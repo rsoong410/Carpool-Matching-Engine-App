@@ -783,7 +783,7 @@ function CarMembers({
             </Pressable>
             {iAmDriver && !isDriver && myRequestId && onCancelRider && (
               <Pressable onPress={() => onCancelRider(myRequestId, m.family)} hitSlop={6} style={{ marginRight: 10 }}>
-                <Text style={styles.askCancel}>Cancel</Text>
+                <Text style={styles.askCancel}>Remove</Text>
               </Pressable>
             )}
             <Pressable onPress={() => onFocus(m.id)} hitSlop={6}>
@@ -1527,11 +1527,13 @@ function PastEventsModal({
   visible,
   events,
   onRemove,
+  onRemoveAll,
   onClose,
 }: {
   visible: boolean;
   events: EventOut[];
   onRemove: (id: string) => void;
+  onRemoveAll: () => void;
   onClose: () => void;
 }) {
   const sorted = [...events].sort((a, b) => b.trip.pickup.earliest.localeCompare(a.trip.pickup.earliest));
@@ -1544,6 +1546,11 @@ function PastEventsModal({
             <Text style={styles.close}>Close</Text>
           </Pressable>
         </View>
+        {sorted.length > 0 && (
+          <Pressable onPress={onRemoveAll} hitSlop={6} style={styles.deleteAllBtn}>
+            <Text style={styles.pastEventDelete}>Delete all</Text>
+          </Pressable>
+        )}
         <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
           {sorted.length === 0 ? (
             <Text style={styles.emptyBody}>No past events.</Text>
@@ -1610,36 +1617,59 @@ function RedeemInviteModal({
             maxLength={6}
           />
           {loading && <Text style={styles.confirmBody}>Looking up that code…</Text>}
-          {preview && (
-            <View style={styles.invitePreviewCard}>
-              <Text style={styles.invitePreviewLine}>
-                {ICON_DRIVER} {preview.driver_username ?? 'A driver'} · {preview.is_private ? '🔒 Private' : '🌐 Public'}
-              </Text>
-              <Text style={styles.invitePreviewLine}>{ICON_DEST} {preview.trip.destination.label}</Text>
-              {preview.preview_carpool && (
-                <>
-                  <Text style={styles.invitePreviewLine}>
-                    {ICON_RIDER} Already in the car: {preview.preview_carpool.riders.map((r) => r.family).join(', ')}
-                  </Text>
+          {preview && (() => {
+            const previewPhotos: Record<string, string | undefined> = Object.fromEntries(
+              preview.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string]),
+            );
+            const previewAvatars: Record<string, string | undefined> = Object.fromEntries(
+              preview.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string]),
+            );
+            return (
+              <View style={styles.invitePreviewCard}>
+                <Text style={styles.invitePreviewLine}>
+                  {ICON_DRIVER} {preview.driver_username ?? 'A driver'} · {preview.is_private ? '🔒 Private' : '🌐 Public'}
+                </Text>
+                <Text style={styles.invitePreviewLine}>{ICON_DEST} {preview.trip.destination.label}</Text>
+                {preview.preview_carpool ? (
+                  <>
+                    <Text style={styles.invitePreviewLine}>
+                      {ICON_RIDER} Already in the car: {preview.preview_carpool.riders.map((r) => r.family).join(', ')}
+                    </Text>
+                    <View style={styles.invitePreviewMap}>
+                      <CarpoolMap
+                        trips={[preview.preview_carpool.driver, ...preview.preview_carpool.riders]}
+                        carpools={[]}
+                        previewCarpools={[preview.preview_carpool]}
+                        photosById={previewPhotos}
+                        avatarsById={previewAvatars}
+                        selectedId={null}
+                        onSelect={() => {}}
+                        height={160}
+                      />
+                    </View>
+                    <Timeline timeline={preview.preview_carpool.timeline} color={PREVIEW_ROUTE} />
+                  </>
+                ) : (
                   <View style={styles.invitePreviewMap}>
                     <CarpoolMap
-                      trips={[preview.preview_carpool.driver, ...preview.preview_carpool.riders]}
+                      trips={[preview.trip]}
                       carpools={[]}
-                      previewCarpools={[preview.preview_carpool]}
+                      previewRoutes={[{ trip: preview.trip, geometry: preview.solo_route?.geometry ?? null }]}
+                      photosById={previewPhotos}
+                      avatarsById={previewAvatars}
                       selectedId={null}
                       onSelect={() => {}}
                       height={160}
                     />
                   </View>
-                  <Timeline timeline={preview.preview_carpool.timeline} color={PREVIEW_ROUTE} />
-                </>
-              )}
-              <Text style={styles.invitePreviewHint}>
-                Continuing creates a new rider event matching this trip exactly — you'll just add
-                your home address. It's auto-confirmed, no waiting for an accept.
-              </Text>
-            </View>
-          )}
+                )}
+                <Text style={styles.invitePreviewHint}>
+                  Continuing creates a new rider event matching this trip exactly — you'll just add
+                  your home address. It's auto-confirmed, no waiting for an accept.
+                </Text>
+              </View>
+            );
+          })()}
           {error && <Text style={styles.errorText}>{error}</Text>}
           <View style={styles.modalBtnRow}>
             <Pressable onPress={onClose} style={[styles.reqBtn, styles.reqDecline, { flex: 1 }]}>
@@ -3039,6 +3069,33 @@ export default function App() {
     );
   }
 
+  /** Clear every past event at once — same per-event delete as `doRemoveEvent`,
+   * just run over the whole history list, so someone with a long history
+   * isn't stuck deleting one at a time. */
+  function removeAllPastEvents() {
+    if (pastEvents.length === 0) return;
+    Alert.alert(
+      'Delete all past events?',
+      `This removes all ${pastEvents.length} event${pastEvents.length === 1 ? '' : 's'} from your history. This cannot be undone.`,
+      [
+        { text: 'Keep them', style: 'cancel' },
+        {
+          text: 'Delete all',
+          style: 'destructive',
+          onPress: () => {
+            if (!ownerId) return;
+            const ids = pastEvents.map((e) => e.id);
+            withBusyOverlay(async () => {
+              await Promise.all(ids.map((id) => deleteEvent(ownerId, id)));
+              ids.forEach((id) => recentlyDeletedIds.current.add(id));
+              setEvents((cur) => cur.filter((e) => !ids.includes(e.id)));
+            });
+          },
+        },
+      ],
+    );
+  }
+
   // Detect an itinerary change: your confirmed car's OTHER riders (added or
   // removed) since we last saw it — either direction means your actual
   // route/timing may have shifted, not just a new addition. Covers both
@@ -3688,6 +3745,7 @@ export default function App() {
         visible={historyOpen}
         events={pastEvents}
         onRemove={removePastEvent}
+        onRemoveAll={removeAllPastEvents}
         onClose={() => setHistoryOpen(false)}
       />
 
@@ -3711,6 +3769,8 @@ export default function App() {
         <AddTripForm
           owner={ownerId}
           myName={username}
+          myPhoto={profile?.photo_base64 ?? null}
+          myAvatar={profile?.avatar_emoji ?? null}
           placing={placing}
           pendingHome={pendingHome}
           savedHomeLabel={home?.label ?? null}
@@ -3784,6 +3844,7 @@ const styles = StyleSheet.create({
   pastEventTitle: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#475569' },
   pastEventSub: { fontSize: 12, color: '#94a3b8', marginTop: 2 },
   pastEventDelete: { fontSize: 13, color: '#b91c1c', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  deleteAllBtn: { alignSelf: 'flex-end', paddingVertical: 8, marginBottom: 4 },
   heading: { fontSize: 20, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#181b34' },
   logout: { fontSize: 12, color: '#8b93a7', marginTop: 1, fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   addChip: {

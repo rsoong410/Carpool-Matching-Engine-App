@@ -281,6 +281,12 @@ export interface InvitePreview {
   // with real route geometry, so you can see the actual itinerary you'd be
   // joining. Null if the driver has no confirmed riders yet.
   preview_carpool: Carpool | null;
+  // The driver's own solo route — set whenever preview_carpool isn't (no
+  // confirmed riders yet), so there's still a real route to show.
+  solo_route: SoloRoute | null;
+  // Contact cards (photo/avatar_emoji) for the driver + any already-accepted
+  // riders shown on the preview map — Trip itself carries neither.
+  contacts: ContactOut[];
 }
 
 /** "They marked their ride done — is it done for you too?" One entry per

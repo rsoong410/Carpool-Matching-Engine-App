@@ -1630,8 +1630,13 @@ def test_invite_preview_shows_trip_without_redeeming():
     assert body["days"] == [1, 3, 5]
     assert body["is_private"] is True
     assert body["trip"]["destination"]["label"] == PARK["label"]
-    # No riders confirmed yet -> nothing worth drawing a route/car for.
+    # No riders confirmed yet -> no real multi-stop carpool to preview, but
+    # the driver's own solo route + contact card (photo/avatar) still show —
+    # their trip is real regardless of riders, so a freshly-shared code
+    # isn't a dead end with nothing to look at.
     assert body["preview_carpool"] is None
+    assert body["solo_route"] is not None
+    assert any(c["username"] == drv["username"] for c in body["contacts"])
 
     # No request was created by just previewing.
     assert client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"] == []

@@ -1285,6 +1285,16 @@ class InvitePreview(BaseModel):
     days: list[int]        # the driver's recurrence, so the new rider event matches it
     is_private: bool
     preview_carpool: Carpool | None = None  # the driver's CURRENT car (confirmed riders only), with real route geometry
+    # The driver's own solo route — populated whenever `preview_carpool` isn't
+    # (no accepted riders yet), so a freshly-shared code still shows a real
+    # route instead of nothing at all; the driver's own trip is real/happening
+    # regardless of riders, same rule used everywhere else in the app.
+    solo_route: SoloRoute | None = None
+    # Contact cards (photo/avatar_emoji included) for everyone `preview_carpool`
+    # or `solo_route` draws a pin for — the driver, plus any already-accepted
+    # riders — keyed by trip id client-side. `Trip` itself carries no
+    # photo/avatar, so without this the map fell back to a plain initial.
+    contacts: list[ContactOut] = []
 
 
 @app.get("/invite/preview", response_model=InvitePreview)
@@ -1316,14 +1326,20 @@ def invite_preview(code: str, owner: str) -> InvitePreview:
     # The driver's real, CURRENT car (already-accepted riders only — the
     # redeemer hasn't joined yet, so they're deliberately not in this list)
     # so the redeemer sees the actual route/itinerary they'd be joining, not
-    # just the destination/time text. `None` if the driver has no riders yet
-    # (a solo trip has nothing worth drawing here beyond what the form
-    # already prefills).
-    accepted = _riders_from_requests(db.requests_by_driver_event(target_id, "accepted"))
+    # just the destination/time text.
+    accepted_rows = db.requests_by_driver_event(target_id, "accepted")
+    accepted = _riders_from_requests(accepted_rows)
     preview_cp = _confirmed_carpool(_named(target_owner, normalized_trip), accepted, with_geometry=True) if accepted else None
+    # No confirmed riders yet (the common case right after sharing a fresh
+    # code) — still show the driver's own real route rather than nothing,
+    # same "your own trip is real regardless of riders" rule used everywhere
+    # else (see isConfirmedEvent).
+    solo = _solo_route(normalized_trip) if preview_cp is None else None
+    contact_ids = [target_id] + [r["rider_event_id"] for r in accepted_rows]
+    contacts = [c for c in (_contact_for_trip(cid) for cid in contact_ids) if c is not None]
     return InvitePreview(
         driver_username=db.get_username(target_owner), trip=target_trip, days=days, is_private=is_private,
-        preview_carpool=preview_cp,
+        preview_carpool=preview_cp, solo_route=solo, contacts=contacts,
     )
 
 

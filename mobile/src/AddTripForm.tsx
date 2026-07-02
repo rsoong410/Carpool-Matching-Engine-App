@@ -457,6 +457,8 @@ function useSuggestions(query: string): GeocodeResult[] {
 export function AddTripForm({
   owner,
   myName = null,
+  myPhoto = null,
+  myAvatar = null,
   placing,
   pendingHome,
   savedHomeLabel = null,
@@ -481,6 +483,12 @@ export function AddTripForm({
   // placeholder "You" as its `family`, giving a "Y" initial inconsistent with
   // every other map's real-name initial.
   myName?: string | null;
+  // Same reasoning as myName — this preview trip is client-only, so the map's
+  // photo/avatar-emoji fallback chain has nothing to key off of without
+  // these; without them the pin always fell back to a plain initial, even
+  // for an account with a real photo or chosen avatar everywhere else.
+  myPhoto?: string | null;
+  myAvatar?: string | null;
   placing: boolean;
   pendingHome: { lat: number; lng: number } | null;
   savedHomeLabel?: string | null;
@@ -751,12 +759,20 @@ export function AddTripForm({
     const overnight = ae < pe;
     const pickupYmd = ymdStr(date);
     const arrivalYmd = overnight ? ymdStr(shiftDate(date, 1)) : pickupYmd;
-    // A one-time event's date+time has to be in the future — a recurring one
-    // just repeats on its chosen weekdays going forward, so this calendar
-    // date (unused by the matcher there) doesn't need the same check.
+    // A one-time event's pickup WINDOW has to not be fully over yet — a
+    // recurring one just repeats on its chosen weekdays going forward, so
+    // this calendar date (unused by the matcher there) doesn't need the same
+    // check. Checked against the LATEST end of the window, not the earliest
+    // start: a "4:15-4:45 PM" pickup is still perfectly joinable at 4:15 or
+    // 4:30 — the window hasn't closed yet. This matters most for redeeming a
+    // driver's invite code, where the prefilled pickup time is the driver's
+    // OWN real, possibly-already-started trip — checking against the
+    // earliest bound used to block joining a ride that was actively
+    // happening right now, which is exactly when someone would want to grab
+    // a same-day empty seat.
     if (days.length === 0) {
-      const pickupAt = new Date(date.y, date.mo - 1, date.d, Math.floor(pe / 60), pe % 60);
-      if (pickupAt.getTime() < Date.now()) {
+      const pickupWindowEndsAt = new Date(date.y, date.mo - 1, date.d, Math.floor(pl / 60), pl % 60);
+      if (pickupWindowEndsAt.getTime() < Date.now()) {
         return fail('date', 'Pick a date and time that hasn’t already passed');
       }
     } else {
@@ -890,6 +906,8 @@ export function AddTripForm({
                       selectedId={null}
                       onSelect={() => {}}
                       previewRoutes={[{ trip: previewTrip, geometry: reviewRoute?.geometry ?? null }]}
+                      photosById={myPhoto ? { me: myPhoto } : {}}
+                      avatarsById={myAvatar ? { me: myAvatar } : {}}
                       height={180}
                     />
                   )}
