@@ -289,6 +289,16 @@ export interface InvitePreview {
   contacts: ContactOut[];
 }
 
+/** The REAL combined route/itinerary a redeemer would get by joining a
+ * code's driver, computed from their chosen home — before the rider event
+ * is even created (see GET /invite/route-preview). */
+export interface InviteRoutePreview {
+  feasible: boolean;
+  carpool: Carpool | null;
+  reason: string | null;
+  contacts: ContactOut[];
+}
+
 /** "They marked their ride done — is it done for you too?" One entry per
  * linked ride (never aggregated) — see POST /events/{id}/complete's
  * docstring for why a single confirmation must never cascade to anyone

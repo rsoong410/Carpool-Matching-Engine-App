@@ -22,10 +22,11 @@ import {
   View,
 } from 'react-native';
 
-import { geocode, GeocodeResult, getRouteBetween } from './api';
+import { geocode, GeocodeResult, getRouteBetween, previewInviteRoute } from './api';
 import { CarpoolMap } from './CarpoolMap';
 import { DAY_INITIALS, DAY_NAMES, ICON_DEST, ICON_DRIVER, ICON_RIDER, nextOccurrence, recurrenceLabel } from './theme';
-import { EventOut, Location, Recurrence, Role, SoloRoute, Trip } from './types';
+import { Timeline } from './Timeline';
+import { EventOut, InviteRoutePreview, Location, Recurrence, Role, SoloRoute, Trip } from './types';
 
 /** An address the user has picked before (home OR destination — both are
  * just addresses), remembered across sessions so the next form can suggest
@@ -177,13 +178,19 @@ export interface EventPrefill {
   pickupE: string; pickupEAP: Meridiem; pickupL: string; pickupLAP: Meridiem;
   arriveE: string; arriveEAP: Meridiem; arriveL: string; arriveLAP: Meridiem;
   isPrivate: boolean;
+  // The invite code being redeemed — lets the Confirm screen fetch the REAL
+  // combined route with this driver (see previewInviteRoute) once the
+  // redeemer's picked their home, instead of a generic solo-commute preview.
+  code: string;
 }
 
 /** Build an `EventPrefill` from a driver's trip (as returned by
  * `GET /invite/preview`) — used so redeeming a code creates a rider event
  * that actually matches, instead of guessing which of the rider's existing
  * events applies. */
-export function prefillFromDriverTrip(trip: Trip, days: number[], isPrivate: boolean, driverUsername: string | null): EventPrefill {
+export function prefillFromDriverTrip(
+  trip: Trip, days: number[], isPrivate: boolean, driverUsername: string | null, code: string,
+): EventPrefill {
   const pe = isoToTimeParts(trip.pickup.earliest);
   const pl = isoToTimeParts(trip.pickup.latest);
   const ae = isoToTimeParts(trip.arrival.earliest);
@@ -205,6 +212,7 @@ export function prefillFromDriverTrip(trip: Trip, days: number[], isPrivate: boo
     pickupE: pe.hhmm, pickupEAP: pe.ap, pickupL: pl.hhmm, pickupLAP: pl.ap,
     arriveE: ae.hhmm, arriveEAP: ae.ap, arriveL: al.hhmm, arriveLAP: al.ap,
     isPrivate,
+    code,
   };
 }
 
@@ -364,15 +372,6 @@ function CalendarPicker({
   );
 }
 
-/** One label/value line on the confirmation screen. */
-function ReviewRow({ label, value }: { label: string; value: string }) {
-  return (
-    <View style={styles.reviewRow}>
-      <Text style={styles.reviewLabel}>{label}</Text>
-      <Text style={styles.reviewValue}>{value}</Text>
-    </View>
-  );
-}
 
 /** One time + its own AM/PM toggle (tap the chip to flip), so a window can span
  *  noon, e.g. 11:55 AM – 12:00 PM. */
@@ -575,6 +574,12 @@ export function AddTripForm({
   // than rendering immediately with `geometry: null` (a straight line) and
   // then visibly snapping to the real curved route a moment later.
   const [reviewRouteLoading, setReviewRouteLoading] = useState(false);
+  // When redeeming an invite code (`locked`): the REAL combined route with
+  // this driver's car, computed from the chosen home — shown instead of
+  // `reviewRoute`'s generic solo commute, since we already know exactly
+  // which driver/car this rider would join.
+  const [inviteRoutePreview, setInviteRoutePreview] = useState<InviteRoutePreview | null>(null);
+  const [inviteRoutePreviewLoading, setInviteRoutePreviewLoading] = useState(false);
   // Which role (if either) the account's profile isn't ready for yet — drives
   // a red outline on just THAT button (not the whole rider/driver row) plus
   // an explanatory line directly under it.
@@ -803,6 +808,7 @@ export function AddTripForm({
     if (validate()) {
       setError(null);
       setReviewRoute(null);
+      setInviteRoutePreview(null);
       setReviewing(true);
     }
   }
@@ -814,7 +820,10 @@ export function AddTripForm({
   // that straight line as an interim state and then visibly snaps to the
   // real curved route a moment later.
   useEffect(() => {
-    if (!reviewing || !pendingHome || !dest) return;
+    // When redeeming a code, the combined-route effect below covers the map
+    // instead — a plain solo route would just be wasted work (and the wrong
+    // thing to show; see that effect's comment).
+    if (!reviewing || locked || !pendingHome || !dest) return;
     let alive = true;
     setReviewRouteLoading(true);
     getRouteBetween(pendingHome, dest)
@@ -822,7 +831,23 @@ export function AddTripForm({
       .catch(() => {})
       .finally(() => { if (alive) setReviewRouteLoading(false); });
     return () => { alive = false; };
-  }, [reviewing, pendingHome?.lat, pendingHome?.lng, dest?.lat, dest?.lng]);
+  }, [reviewing, locked, pendingHome?.lat, pendingHome?.lng, dest?.lat, dest?.lng]);
+
+  // Redeeming a code: fetch the REAL combined route/itinerary this rider
+  // would get by joining the driver's car, from their chosen home — the
+  // whole point of this screen is "here's what accepting looks like," so a
+  // generic solo-commute preview undersold it (and didn't show the driver's
+  // pin/avatar at all).
+  useEffect(() => {
+    if (!reviewing || !locked || !prefill || !pendingHome) return;
+    let alive = true;
+    setInviteRoutePreviewLoading(true);
+    previewInviteRoute(prefill.code, owner, pendingHome, seats, shareOk)
+      .then((r) => { if (alive) setInviteRoutePreview(r); })
+      .catch(() => { if (alive) setInviteRoutePreview(null); })
+      .finally(() => { if (alive) setInviteRoutePreviewLoading(false); });
+    return () => { alive = false; };
+  }, [reviewing, locked, prefill, owner, pendingHome?.lat, pendingHome?.lng, seats, shareOk]);
 
   // "Confirm & submit" actually posts the event.
   async function confirm() {
@@ -865,38 +890,83 @@ export function AddTripForm({
           </Pressable>
         </View>
         <ScrollView>
-          {locked && <ReviewRow label="Driver" value={prefill?.driverUsername ?? 'a driver'} />}
-          <ReviewRow label="Role" value={role === 'driver' ? `${ICON_DRIVER} Driver` : `${ICON_RIDER} Rider`} />
-          <ReviewRow label={locked ? 'Your home' : 'Home'} value={homeLabel || 'Pinned on map'} />
-          <ReviewRow label="Destination" value={dest?.label ?? '—'} />
-          <ReviewRow label="Date" value={dateStr} />
-          <ReviewRow label="Repeats" value={days.length === 0 ? recurrenceLabel(days) : `Every ${recurrenceLabel(days)}`} />
-          <ReviewRow label="Leave home" value={`${pickupE} ${pickupEAP} – ${pickupL} ${pickupLAP}`} />
-          <ReviewRow
-            label="Arrive"
-            value={`${arriveE} ${arriveEAP} – ${arriveL} ${arriveLAP}${willBeOvernight ? ' (next day)' : ''}`}
-          />
-          <ReviewRow label={seatsLabel} value={String(seats)} />
-          {role === 'rider' && <ReviewRow label="Share car" value={shareOk ? 'Yes' : 'No — private ride'} />}
-          <ReviewRow
-            label="Visibility"
-            value={isPrivate ? '🔒 Private — invite only' : '🌐 Public — discoverable by anyone'}
-          />
+          {/* One compact summary card instead of a long list of individual
+              rows — same visual language as the "Join with invite code" /
+              "Editing your event" cards shown one step earlier in this same
+              form, so the whole flow reads consistently instead of ending
+              on a much noisier screen than it started on. */}
+          <View style={styles.lockedSummary}>
+            <Text style={styles.lockedSummaryTitle}>
+              {locked
+                ? `${ICON_RIDER} Joining ${prefill?.driverUsername ?? 'a driver'}'s ride`
+                : `${role === 'driver' ? ICON_DRIVER : ICON_RIDER} ${isEditing ? `Your ${role ?? ''} event` : `New ${role ?? ''} event`}`}
+            </Text>
+            <Text style={styles.lockedSummaryLine}>{ICON_DEST} {dest?.label ?? '—'}</Text>
+            <Text style={styles.lockedSummaryLine}>
+              📅 {dateStr}{days.length > 0 ? ` · Repeats every ${recurrenceLabel(days)}` : ` · ${recurrenceLabel(days)}`}
+            </Text>
+            <Text style={styles.lockedSummaryLine}>
+              Leave {pickupE} {pickupEAP}–{pickupL} {pickupLAP} · Arrive {arriveE} {arriveEAP}–{arriveL} {arriveLAP}
+              {willBeOvernight ? ' (next day)' : ''}
+            </Text>
+            <Text style={styles.lockedSummaryLine}>
+              🏠 {locked ? 'Your home' : 'Home'}: {homeLabel || 'Pinned on map'}
+            </Text>
+            <Text style={styles.lockedSummaryLine}>
+              {seatsLabel}: {seats}
+              {role === 'rider' ? ` · Share car: ${shareOk ? 'Yes' : 'No — private ride'}` : ''}
+            </Text>
+            <Text style={styles.lockedSummaryLine}>
+              {isPrivate ? '🔒 Private — invite only' : '🌐 Public — discoverable by anyone'}
+            </Text>
+          </View>
 
-          {pendingHome && dest && (() => {
-            const previewTrip: Trip = {
-              id: 'me', family: myName || 'You', role: role ?? 'rider',
-              origin: { lat: pendingHome.lat, lng: pendingHome.lng, label: homeLabel ?? 'Home' },
-              destination: dest,
-              pickup: { earliest: '2026-01-01T00:00:00', latest: '2026-01-01T00:00:00' },
-              arrival: { earliest: '2026-01-01T00:00:00', latest: '2026-01-01T00:00:00' },
-              seats,
-            };
-            return (
-              <>
-                <Text style={styles.reviewSectionLabel}>Route</Text>
-                <View style={[styles.reviewMap, { height: 180 }]}>
-                  {reviewRouteLoading ? (
+          {pendingHome && dest && (
+            <>
+              <Text style={styles.reviewSectionLabel}>Route</Text>
+              <View style={[styles.reviewMap, { height: 180 }]}>
+                {locked ? (
+                  inviteRoutePreviewLoading ? (
+                    <ActivityIndicator style={{ flex: 1 }} />
+                  ) : inviteRoutePreview?.carpool ? (
+                    <CarpoolMap
+                      trips={[inviteRoutePreview.carpool.driver, ...inviteRoutePreview.carpool.riders]}
+                      carpools={[]}
+                      previewCarpools={[inviteRoutePreview.carpool]}
+                      meId="preview"
+                      selectedId={null}
+                      onSelect={() => {}}
+                      photosById={{
+                        ...Object.fromEntries(
+                          inviteRoutePreview.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string]),
+                        ),
+                        ...(myPhoto ? { preview: myPhoto } : {}),
+                      }}
+                      avatarsById={{
+                        ...Object.fromEntries(
+                          inviteRoutePreview.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string]),
+                        ),
+                        ...(myAvatar ? { preview: myAvatar } : {}),
+                      }}
+                      height={180}
+                    />
+                  ) : (
+                    <View style={styles.reviewRouteFallback}>
+                      <Text style={styles.reviewRouteFallbackText}>
+                        {inviteRoutePreview?.reason ?? "Couldn't load the route with this driver — you can still continue."}
+                      </Text>
+                    </View>
+                  )
+                ) : (() => {
+                  const previewTrip: Trip = {
+                    id: 'me', family: myName || 'You', role: role ?? 'rider',
+                    origin: { lat: pendingHome.lat, lng: pendingHome.lng, label: homeLabel ?? 'Home' },
+                    destination: dest,
+                    pickup: { earliest: '2026-01-01T00:00:00', latest: '2026-01-01T00:00:00' },
+                    arrival: { earliest: '2026-01-01T00:00:00', latest: '2026-01-01T00:00:00' },
+                    seats,
+                  };
+                  return reviewRouteLoading ? (
                     <ActivityIndicator style={{ flex: 1 }} />
                   ) : (
                     <CarpoolMap
@@ -910,11 +980,17 @@ export function AddTripForm({
                       avatarsById={myAvatar ? { me: myAvatar } : {}}
                       height={180}
                     />
-                  )}
-                </View>
-              </>
-            );
-          })()}
+                  );
+                })()}
+              </View>
+              {locked && inviteRoutePreview?.carpool && (
+                <>
+                  <Text style={styles.reviewSectionLabel}>Itinerary</Text>
+                  <Timeline timeline={inviteRoutePreview.carpool.timeline} />
+                </>
+              )}
+            </>
+          )}
 
           {error && <Text style={styles.error}>{error}</Text>}
 
@@ -1376,17 +1452,13 @@ const styles = StyleSheet.create({
   },
   addBtnText: { color: '#fff', fontSize: 16, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
 
-  reviewRow: {
-    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-    paddingVertical: 13, borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
-  },
-  reviewLabel: { fontSize: 14, color: '#64748b', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  reviewValue: { fontSize: 15, color: '#111', fontFamily: 'Nunito_700Bold', fontWeight: '700', flexShrink: 1, textAlign: 'right', marginLeft: 12 },
   reviewSectionLabel: { fontSize: 13, color: '#64748b', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginTop: 16, marginBottom: 8 },
   reviewMap: {
     borderRadius: 12, overflow: 'hidden', marginBottom: 8,
     backgroundColor: '#f1f5f9', alignItems: 'center', justifyContent: 'center',
   },
+  reviewRouteFallback: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 16 },
+  reviewRouteFallbackText: { fontSize: 13, color: '#64748b', textAlign: 'center' },
   backBtn: { marginTop: 10, paddingVertical: 12, alignItems: 'center' },
   backBtnText: { color: '#3B6FF0', fontSize: 15, fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
 

@@ -1343,6 +1343,63 @@ def invite_preview(code: str, owner: str) -> InvitePreview:
     )
 
 
+class InviteRoutePreviewResponse(BaseModel):
+    """The REAL combined route/itinerary a redeemer would get by joining this
+    code's driver, computed from their chosen home — before they've submitted
+    anything. Lets the Confirm screen show what accepting the invite actually
+    looks like (route + timeline), not just a generic solo commute."""
+
+    feasible: bool
+    carpool: Carpool | None = None
+    reason: str | None = None
+    # Driver + already-accepted riders' contact cards (photo/avatar_emoji),
+    # for the preview map — Trip itself carries neither.
+    contacts: list[ContactOut] = []
+
+
+@app.get("/invite/route-preview", response_model=InviteRoutePreviewResponse)
+def invite_route_preview(
+    code: str, owner: str, home_lat: float, home_lng: float,
+    home_label: str | None = None, seats: int = 1, share_ok: bool = True,
+) -> InviteRoutePreviewResponse:
+    """Preview the combined route the redeemer would actually get, from their
+    chosen home — before the rider event is even created. Builds a synthetic
+    (never persisted) rider Trip whose pickup/arrival windows are copied
+    straight from the driver's own trip, exactly like the real rider event
+    `POST /invite/redeem` goes on to create (see the client's
+    `prefillFromDriverTrip`) — so this preview matches what redeeming
+    actually produces, not an approximation.
+    """
+    code = code.strip().upper()
+    target = db.get_event_by_invite_code(code)
+    if target is None:
+        raise HTTPException(404, "invalid invite code")
+    target_id, target_owner, target_trip = target
+    if target_owner == owner:
+        raise HTTPException(400, "that's your own invite code")
+    if target_trip.role != Role.DRIVER:
+        raise HTTPException(400, "only a driver's invite code can be redeemed")
+    _owner, _days, normalized_trip = db.get_event(target_id)
+    accepted_rows = db.requests_by_driver_event(target_id, "accepted")
+    accepted = _riders_from_requests(accepted_rows)
+    driver_trip = _named(target_owner, normalized_trip)
+    synthetic_rider = normalized_trip.model_copy(update={
+        "id": "preview", "family": db.get_username(owner) or "You", "role": Role.RIDER,
+        "origin": Location(lat=home_lat, lng=home_lng, label=home_label),
+        "seats": seats, "share_ok": share_ok,
+    })
+    preview_cp = _fits_with_current(driver_trip, accepted, synthetic_rider, with_geometry=True)
+    contact_ids = [target_id] + [r["rider_event_id"] for r in accepted_rows]
+    contacts = [c for c in (_contact_for_trip(cid) for cid in contact_ids) if c is not None]
+    if preview_cp is None:
+        return InviteRoutePreviewResponse(
+            feasible=False,
+            reason="no departure time fits your pickup and arrival windows alongside this driver's car",
+            contacts=contacts,
+        )
+    return InviteRoutePreviewResponse(feasible=True, carpool=preview_cp, contacts=contacts)
+
+
 @app.post("/invite/redeem", response_model=RedeemInviteResponse)
 def redeem_invite(body: RedeemInviteBody) -> RedeemInviteResponse:
     """Join a DRIVER's event directly via its invite code, instead of the

@@ -1673,6 +1673,45 @@ def test_invite_preview_shows_trip_without_redeeming():
     client.delete(f"/events/{r2_event['id']}", params={"owner": rider2["token"]})
 
 
+def test_invite_route_preview_shows_real_combined_route_before_redeeming():
+    """GET /invite/route-preview computes the ACTUAL combined route/itinerary
+    a redeemer would get, from their chosen home, before the rider event is
+    even created — so the Confirm screen can show a real route instead of a
+    generic solo commute."""
+    drv = client.post("/signup", json={"username": f"rprev-d-{os.getpid()}", "password": "secret"}).json()
+    drv_event = client.post("/events", json={
+        "owner": drv["token"], "days": [],
+        "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
+    }).json()
+    code = drv_event["invite_code"]
+    rider = client.post("/signup", json={"username": f"rprev-r-{os.getpid()}", "password": "secret"}).json()
+
+    resp = client.get("/invite/route-preview", params={
+        "code": code, "owner": rider["token"], "home_lat": 37.7570, "home_lng": -122.4275,
+        "home_label": "My Home", "seats": 1, "share_ok": True,
+    })
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["feasible"] is True
+    assert body["carpool"] is not None
+    assert body["carpool"]["driver"]["family"] == drv["username"]
+    assert len(body["carpool"]["timeline"]) > 0
+    assert any(c["username"] == drv["username"] for c in body["contacts"])
+
+    # No rider event or request was created by just previewing.
+    assert client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"] == []
+
+    # Invalid/own-code/non-driver-code guards mirror /invite/preview.
+    assert client.get("/invite/route-preview", params={
+        "code": "ZZZZZZ", "owner": rider["token"], "home_lat": 37.75, "home_lng": -122.42,
+    }).status_code == 404
+    assert client.get("/invite/route-preview", params={
+        "code": code, "owner": drv["token"], "home_lat": 37.75, "home_lng": -122.42,
+    }).status_code == 400
+
+    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
+
+
 def test_invite_code_rejects_invalid_own_code_and_non_driver_codes():
     drv = client.post("/signup", json={"username": f"inv-bad-d-{os.getpid()}", "password": "secret"}).json()
     drv_event = client.post("/events", json={

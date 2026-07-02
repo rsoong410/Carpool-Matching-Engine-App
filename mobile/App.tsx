@@ -72,8 +72,8 @@ import { ChatModal } from './src/ChatModal';
 import { isConfirmedEvent, scheduleLines } from './src/eventStatus';
 import { LoginScreen } from './src/LoginScreen';
 import { ProfileScreen } from './src/ProfileScreen';
+import { Timeline } from './src/Timeline';
 import {
-  carpoolColor,
   dateLabel,
   DAY_NAMES,
   hhmm,
@@ -99,11 +99,9 @@ import {
   Profile,
   Recurrence,
   RequestOut,
-  StopTime,
   Trip,
 } from './src/types';
 
-const YOU_COLOR = carpoolColor(0);
 type Home = { lat: number; lng: number; label?: string } | null;
 
 /** "First Last" from a contact card, or null if neither is set. */
@@ -562,24 +560,9 @@ function EventRow({
   );
 }
 
-const stopIcon = (k: StopTime['kind']) =>
-  k === 'depart' ? ICON_DRIVER : k === 'pickup' ? ICON_RIDER : ICON_DEST;
-
-/** The per-stop ETA list (depart -> pickups -> arrive), with grace ranges. */
-function Timeline({ timeline, color = YOU_COLOR }: { timeline: StopTime[]; color?: string }) {
-  return (
-    <>
-      {timeline.map((s, i) => (
-        <View key={i} style={styles.timelineRow}>
-          <Text style={[styles.timeCol, { color }]}>{hhmmRange(s.time, s.time_latest)}</Text>
-          <Text style={styles.stopCol}>
-            {stopIcon(s.kind)} {s.label}
-          </Text>
-        </View>
-      ))}
-    </>
-  );
-}
+// Timeline now lives in ./src/Timeline — shared with AddTripForm's Confirm
+// screen (an invite-redeem preview needs the same per-stop ETA list before
+// the event even exists yet).
 
 /** One driver a rider is waiting on — rendered like a real event card (full
  * itinerary, ETA, and a map of the proposed route) but amber/"pending"-colored,
@@ -1650,18 +1633,26 @@ function RedeemInviteModal({
                     <Timeline timeline={preview.preview_carpool.timeline} color={PREVIEW_ROUTE} />
                   </>
                 ) : (
-                  <View style={styles.invitePreviewMap}>
-                    <CarpoolMap
-                      trips={[preview.trip]}
-                      carpools={[]}
-                      previewRoutes={[{ trip: preview.trip, geometry: preview.solo_route?.geometry ?? null }]}
-                      photosById={previewPhotos}
-                      avatarsById={previewAvatars}
-                      selectedId={null}
-                      onSelect={() => {}}
-                      height={160}
-                    />
-                  </View>
+                  <>
+                    <View style={styles.invitePreviewMap}>
+                      <CarpoolMap
+                        trips={[preview.trip]}
+                        carpools={[]}
+                        previewRoutes={[{ trip: preview.trip, geometry: preview.solo_route?.geometry ?? null }]}
+                        photosById={previewPhotos}
+                        avatarsById={previewAvatars}
+                        selectedId={null}
+                        onSelect={() => {}}
+                        height={160}
+                      />
+                    </View>
+                    {preview.solo_route?.duration_minutes != null && (
+                      <Text style={styles.invitePreviewLine}>
+                        🚗 ~{Math.round(preview.solo_route.duration_minutes)} min drive — the actual route once you
+                        add your home comes next.
+                      </Text>
+                    )}
+                  </>
                 )}
                 <Text style={styles.invitePreviewHint}>
                   Continuing creates a new rider event matching this trip exactly — you'll just add
@@ -3017,10 +3008,11 @@ export default function App() {
    * could mismatch destination/time. */
   function continueRedeem() {
     if (!redeemPreview) return;
+    const code = redeemCode.trim().toUpperCase();
     const prefill = prefillFromDriverTrip(
-      redeemPreview.trip, redeemPreview.days, redeemPreview.is_private, redeemPreview.driver_username,
+      redeemPreview.trip, redeemPreview.days, redeemPreview.is_private, redeemPreview.driver_username, code,
     );
-    setPendingRedeemCode(redeemCode.trim().toUpperCase());
+    setPendingRedeemCode(code);
     setRedeemOpen(false);
     openForm(prefill);
   }
@@ -3948,9 +3940,6 @@ const styles = StyleSheet.create({
   itineraryToggle: { alignItems: 'center', paddingVertical: 6, marginBottom: 6 },
   itineraryToggleText: { fontSize: 12, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
 
-  timelineRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4 },
-  timeCol: { width: 128, fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700', fontVariant: ['tabular-nums'] },
-  stopCol: { flex: 1, fontSize: 14, color: '#222' },
 
   noMatch: {
     backgroundColor: '#fffbeb', borderRadius: 12, padding: 16,

@@ -20,6 +20,7 @@ import {
   EventOut,
   FindMatchResponse,
   InvitePreview,
+  InviteRoutePreview,
   MatchResponse,
   Message,
   MultiPreview,
@@ -201,6 +202,30 @@ export async function previewInvite(code: string, owner: string): Promise<Invite
     throw new Error(`Looking up that code failed (${res.status}): ${detail}`);
   }
   return (await res.json()) as InvitePreview;
+}
+
+/** The REAL combined route/itinerary a redeemer would get by joining a
+ * code's driver, computed from their chosen home — before any rider event
+ * exists yet, so the Confirm screen can show a real route instead of a
+ * generic solo commute. */
+export async function previewInviteRoute(
+  code: string,
+  owner: string,
+  home: { lat: number; lng: number; label?: string },
+  seats: number,
+  shareOk: boolean,
+): Promise<InviteRoutePreview> {
+  const params = new URLSearchParams({
+    code, owner, home_lat: String(home.lat), home_lng: String(home.lng),
+    seats: String(seats), share_ok: String(shareOk),
+  });
+  if (home.label) params.set('home_label', home.label);
+  const res = await fetch(`${BASE_URL}/invite/route-preview?${params.toString()}`);
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Loading that route failed (${res.status}): ${detail}`);
+  }
+  return (await res.json()) as InviteRoutePreview;
 }
 
 /** Join a driver's event via their invite code, using one of my own RIDER
