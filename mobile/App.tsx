@@ -84,6 +84,7 @@ import {
   nextOccurrenceLabel,
   PREVIEW_ROUTE,
   recurrenceLabel,
+  tripTitle,
   windowStr,
 } from './src/theme';
 import {
@@ -450,7 +451,7 @@ function EventRow({
       <View style={{ flex: 1 }}>
         <Pressable onPress={onDetails}>
           <Text style={styles.eventTitle} numberOfLines={1}>
-            {trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} {trip.destination.label}
+            {trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} {tripTitle(trip)}
           </Text>
           <Text style={styles.eventSub} numberOfLines={1}>
             {event.is_private ? '🔒' : '🌐'} {recurrenceLabel(days)}
@@ -1542,7 +1543,7 @@ function PastEventsModal({
               <View key={e.id} style={styles.pastEventRow}>
                 <View style={{ flex: 1 }}>
                   <Text style={styles.pastEventTitle} numberOfLines={1}>
-                    {e.trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} {e.trip.destination.label}
+                    {e.trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} {tripTitle(e.trip)}
                   </Text>
                   <Text style={styles.pastEventSub}>
                     {dateLabel(e.trip.pickup.earliest)} · leave {hhmm(e.trip.pickup.earliest)}
@@ -1612,7 +1613,7 @@ function RedeemInviteModal({
                 <Text style={styles.invitePreviewLine}>
                   {ICON_DRIVER} {preview.driver_username ?? 'A driver'} · {preview.is_private ? '🔒 Private' : '🌐 Public'}
                 </Text>
-                <Text style={styles.invitePreviewLine}>{ICON_DEST} {preview.trip.destination.label}</Text>
+                <Text style={styles.invitePreviewLine}>{ICON_DEST} {tripTitle(preview.trip)}</Text>
                 {preview.preview_carpool ? (
                   <>
                     <Text style={styles.invitePreviewLine}>
@@ -1741,7 +1742,7 @@ function DetailModal({
     ? detail.request.initiated_by === 'driver'
       ? `Ride offer from ${detail.request.counterpart_username ?? 'a driver'}`
       : `Request from ${detail.request.counterpart_username ?? 'a rider'}`
-    : `${trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} ${trip.destination.label}`;
+    : `${trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} ${tripTitle(trip)}`;
   // For the standalone request-detail view: `detail.request.trip` is the
   // COUNTERPART's trip (see RequestOut's doc comment), so `trip.id` already
   // keys THEM — this derives the other one (mine) from whichever of
@@ -2565,6 +2566,22 @@ export default function App() {
   // settings screen.
   const [viewingOwnProfile, setViewingOwnProfile] = useState(false);
   const [formVisible, setFormVisible] = useState(false);
+  // AddTripForm derives a lot of its own state (role, destination, home,
+  // times, ...) from its props via `useState(propValue)` — which only runs
+  // on the component's FIRST mount. If the form is already open (e.g. from
+  // a previous "+ Add event") and something calls openForm/openEditForm/
+  // openTemplateForm again WITHOUT it ever having closed in between, React
+  // reuses the same mounted instance (formVisible was already true, so
+  // nothing forces it to unmount) and every one of those fields silently
+  // keeps its OLD value instead of picking up the new prefill/editing/
+  // template — e.g. redeeming an invite code right after glancing at a
+  // blank "New event" form left `role` stuck at null (triggering a bogus
+  // "pick a role" error even though redeeming should force rider) and
+  // `dest` stuck at null (a blank destination line). Bumping this key on
+  // every open forces a real remount every time, so the form's props-derived
+  // state is always freshly (re)initialized, regardless of whatever was
+  // mounted before.
+  const [formInstanceKey, setFormInstanceKey] = useState(0);
   const [placing, setPlacing] = useState(false);
   const [pendingHome, setPendingHome] = useState<{ lat: number; lng: number; label?: string } | null>(null);
 
@@ -2848,6 +2865,7 @@ export default function App() {
     setFormTemplate(null);
     setPendingHome(home);
     setFormVisible(true);
+    setFormInstanceKey((k) => k + 1);
   }
   // Edit one of the account's own existing events — already passed the
   // profile-completeness gate the first time they created it, so that check
@@ -2861,6 +2879,7 @@ export default function App() {
     setFormTemplate(null);
     setPendingHome({ lat: event.trip.origin.lat, lng: event.trip.origin.lng, label: home?.label });
     setFormVisible(true);
+    setFormInstanceKey((k) => k + 1);
   }
   // Start a brand-new event prefilled from a "different day" candidate
   // (same profile-completeness gate as a normal new event).
@@ -2874,6 +2893,7 @@ export default function App() {
     setFormTemplate(template);
     setPendingHome(home);
     setFormVisible(true);
+    setFormInstanceKey((k) => k + 1);
   }
   function closeForm() {
     Keyboard.dismiss();
@@ -2925,7 +2945,7 @@ export default function App() {
     // event from being created at the same time.
     const clash = events.find((e) => !isPastEvent(e) && eventsConflict(trip, days, e.trip, e.days));
     if (clash) {
-      return `That overlaps your “${clash.trip.destination.label}” event (${recurrenceLabel(clash.days)}).`;
+      return `That overlaps your “${tripTitle(clash.trip)}” event (${recurrenceLabel(clash.days)}).`;
     }
     try {
       // Remember the REAL address text too (trip.origin.label is always the
@@ -2979,7 +2999,7 @@ export default function App() {
     if (!ownerId) return 'Still starting up — try again in a moment';
     const clash = events.find((e) => e.id !== eventId && !isPastEvent(e) && eventsConflict(trip, days, e.trip, e.days));
     if (clash) {
-      return `That overlaps your “${clash.trip.destination.label}” event (${recurrenceLabel(clash.days)}).`;
+      return `That overlaps your “${tripTitle(clash.trip)}” event (${recurrenceLabel(clash.days)}).`;
     }
     try {
       await saveHome({ lat: trip.origin.lat, lng: trip.origin.lng, label: pendingHome?.label });
@@ -3759,6 +3779,7 @@ export default function App() {
 
       {formVisible && ownerId && (
         <AddTripForm
+          key={formInstanceKey}
           owner={ownerId}
           myName={username}
           myPhoto={profile?.photo_base64 ?? null}

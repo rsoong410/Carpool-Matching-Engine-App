@@ -28,6 +28,9 @@ export interface TimeWindow {
 export interface Trip {
   id: string;
   family: string;
+  // Optional user-chosen label (e.g. "Soccer practice carpool") — purely
+  // cosmetic. Every display spot falls back to destination.label when unset.
+  title?: string | null;
   role: Role;
   origin: Location;
   destination: Location;

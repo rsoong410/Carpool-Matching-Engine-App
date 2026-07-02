@@ -241,6 +241,27 @@ def test_events_persist_per_owner_and_can_be_deleted():
     assert client.get("/events", params={"owner": owner}).json()["events"] == []
 
 
+def test_event_title_round_trips_and_is_optional():
+    """A trip's optional `title` (purely cosmetic, the matcher never reads
+    it) is stored and returned as given; a trip with no title (predating the
+    field, or just never set) deserializes fine with title=None."""
+    owner = "device-title-1"
+    trip = _me("rider", 37.766, -122.426, SCHOOL)
+    trip["title"] = "Soccer practice carpool"
+    created = client.post("/events", json={"owner": owner, "days": [], "trip": trip}).json()
+    assert created["trip"]["title"] == "Soccer practice carpool"
+
+    fetched = client.get("/events", params={"owner": owner}).json()["events"][0]
+    assert fetched["trip"]["title"] == "Soccer practice carpool"
+    client.delete(f"/events/{created['id']}", params={"owner": owner})
+
+    # No title given at all -> None, not an error.
+    trip2 = _me("rider", 37.766, -122.426, SCHOOL)
+    created2 = client.post("/events", json={"owner": owner, "days": [], "trip": trip2}).json()
+    assert created2["trip"]["title"] is None
+    client.delete(f"/events/{created2['id']}", params={"owner": owner})
+
+
 def test_delete_other_owners_event_is_a_noop():
     owner = "device-A"
     created = client.post(

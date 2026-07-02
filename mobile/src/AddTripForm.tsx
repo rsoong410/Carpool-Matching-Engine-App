@@ -172,6 +172,9 @@ const isoToDateUS = (iso: string) => `${Number(iso.slice(5, 7))}/${Number(iso.sl
  * rider's own home, party size, share preference, and visibility stay editable. */
 export interface EventPrefill {
   destination: Location;
+  // The driver's own title for this event, if they set one — shown instead
+  // of the raw destination, same fallback used everywhere else (tripTitle).
+  title: string | null;
   driverUsername: string | null;
   dateStr: string;
   days: number[];
@@ -206,6 +209,7 @@ export function prefillFromDriverTrip(
   }
   return {
     destination: trip.destination,
+    title: trip.title ?? null,
     driverUsername,
     dateStr,
     days,
@@ -224,6 +228,7 @@ export function prefillFromDriverTrip(
 export interface EditInit {
   eventId: string;
   role: Role;
+  title: string | null;
   destination: Location;
   dateStr: string;
   days: number[];
@@ -253,6 +258,7 @@ export function editInitFromEvent(event: EventOut): EditInit {
   return {
     eventId: event.id,
     role: t.role,
+    title: t.title ?? null,
     destination: t.destination,
     dateStr,
     days: event.days,
@@ -282,6 +288,9 @@ export function templateForDifferentDay(theirTrip: Trip, theirDays: number[], my
   const d = nextOccurrence(theirDays);
   return {
     role: myRole,
+    // Deliberately not carried over — it's THEIR chosen label for THEIR
+    // event, not necessarily meaningful once this becomes your own.
+    title: null,
     destination: theirTrip.destination,
     dateStr: usStr({ y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate() }),
     days: [],
@@ -524,6 +533,13 @@ export function AddTripForm({
   // linked to it); a "different day" template already picked the role that
   // complements the candidate it was built from.
   const [role, setRole] = useState<Role | null>(locked ? 'rider' : editing?.role ?? template?.role ?? null);
+  // Optional user-chosen label — purely cosmetic (the matcher never reads
+  // it), shown everywhere an event's destination used to be the only thing
+  // identifying it: this event's own row, the Calendar, Confirm/invite-
+  // preview screens. Not offered while redeeming a code (`locked`) — the
+  // destination and everything else there comes from the driver's trip, not
+  // this rider's own choice.
+  const [title, setTitle] = useState(editing?.title ?? template?.title ?? '');
   const [seats, setSeats] = useState(editing?.seats ?? template?.seats ?? 1);
   const [shareOk, setShareOk] = useState(editing?.shareOk ?? template?.shareOk ?? true); // rider: OK to share the car
   const [isPrivate, setIsPrivate] = useState(prefill?.isPrivate ?? editing?.isPrivate ?? template?.isPrivate ?? false); // hide from candidate matching
@@ -859,6 +875,7 @@ export function AddTripForm({
     const trip: Trip = {
       id: 'pending',
       family: 'You',
+      title: locked ? null : (title.trim() || null),
       role,
       origin: { lat: pendingHome.lat, lng: pendingHome.lng, label: 'Home' },
       destination: dest,
@@ -899,18 +916,22 @@ export function AddTripForm({
             <Text style={styles.lockedSummaryTitle}>
               {locked
                 ? `${ICON_RIDER} Joining ${prefill?.driverUsername ?? 'a driver'}'s ride`
-                : `${role === 'driver' ? ICON_DRIVER : ICON_RIDER} ${isEditing ? `Your ${role ?? ''} event` : `New ${role ?? ''} event`}`}
+                : `${role === 'driver' ? ICON_DRIVER : ICON_RIDER} ${
+                    title.trim() || (isEditing ? `Your ${role ?? ''} event` : `New ${role ?? ''} event`)
+                  }`}
             </Text>
-            <Text style={styles.lockedSummaryLine}>{ICON_DEST} {dest?.label ?? '—'}</Text>
+            <Text style={styles.lockedSummaryLine}>
+              🏠 {locked ? 'Your home' : 'Home'}: {homeLabel || 'Pinned on map'}
+            </Text>
+            <Text style={styles.lockedSummaryLine}>
+              {ICON_DEST} {(locked ? prefill?.title : null) || dest?.label || '—'}
+            </Text>
             <Text style={styles.lockedSummaryLine}>
               📅 {dateStr}{days.length > 0 ? ` · Repeats every ${recurrenceLabel(days)}` : ` · ${recurrenceLabel(days)}`}
             </Text>
             <Text style={styles.lockedSummaryLine}>
               Leave {pickupE} {pickupEAP}–{pickupL} {pickupLAP} · Arrive {arriveE} {arriveEAP}–{arriveL} {arriveLAP}
               {willBeOvernight ? ' (next day)' : ''}
-            </Text>
-            <Text style={styles.lockedSummaryLine}>
-              🏠 {locked ? 'Your home' : 'Home'}: {homeLabel || 'Pinned on map'}
             </Text>
             <Text style={styles.lockedSummaryLine}>
               {seatsLabel}: {seats}
@@ -1027,7 +1048,7 @@ export function AddTripForm({
             <Text style={styles.lockedSummaryTitle}>
               {ICON_RIDER} Joining {prefill?.driverUsername ?? 'a driver'}'s ride
             </Text>
-            <Text style={styles.lockedSummaryLine}>{ICON_DEST} {dest?.label}</Text>
+            <Text style={styles.lockedSummaryLine}>{ICON_DEST} {prefill?.title || dest?.label}</Text>
             <Text style={styles.lockedSummaryLine}>
               📅 {dateStr}{days.length > 0 ? ` · Repeats every ${recurrenceLabel(days)}` : ` · ${recurrenceLabel(days)}`}
             </Text>
@@ -1088,6 +1109,24 @@ export function AddTripForm({
                   : "You haven't signed up to be a driver yet — add your license and car details on the Driver tab of your profile."}
               </Text>
             )}
+          </View>
+        )}
+
+        {/* Optional title — purely cosmetic, shown everywhere this event's
+            destination used to be the only thing identifying it (this
+            event's own row, the Calendar, Confirm/invite-preview screens).
+            Not offered while redeeming a code — nothing here is this
+            rider's own to name. */}
+        {!locked && (
+          <View>
+            <Text style={styles.label}>Title (optional)</Text>
+            <TextInput
+              style={styles.input}
+              value={title}
+              onChangeText={setTitle}
+              placeholder={dest?.label || 'e.g. Soccer practice carpool'}
+              autoCapitalize="sentences"
+            />
           </View>
         )}
 
@@ -1370,11 +1409,11 @@ const styles = StyleSheet.create({
   visibilityBodyOn: { color: '#475569' },
 
   lockedSummary: {
-    backgroundColor: '#eef2ff', borderRadius: 12, padding: 14,
+    backgroundColor: '#eef2ff', borderRadius: 14, padding: 18,
     borderWidth: 1, borderColor: '#c7d2fe', marginBottom: 4,
   },
-  lockedSummaryTitle: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#3730a3', marginBottom: 6 },
-  lockedSummaryLine: { fontSize: 13, color: '#4338ca', marginTop: 2 },
+  lockedSummaryTitle: { fontSize: 17, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#3730a3', marginBottom: 8 },
+  lockedSummaryLine: { fontSize: 15, color: '#4338ca', marginTop: 4, lineHeight: 21 },
 
   calendar: {
     marginTop: 8, borderWidth: 1, borderColor: '#d1d5db', borderRadius: 12, padding: 10,

@@ -107,6 +107,12 @@ class Trip(BaseModel):
     id: str
     family: str  # display name for the requesting family, e.g. "The Garcias"
 
+    # Optional user-chosen label for this event (e.g. "Soccer practice
+    # carpool") — purely cosmetic, the matcher never reads it. Every display
+    # spot falls back to `destination.label` when unset, so this stays
+    # backwards-compatible with every trip that predates the field.
+    title: str | None = None
+
     role: Role
     origin: Location
     destination: Location

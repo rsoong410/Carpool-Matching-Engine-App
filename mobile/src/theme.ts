@@ -40,6 +40,14 @@ export const ICON_DRIVER = '🚗';
 export const ICON_RIDER = '👤';
 export const ICON_DEST = '🏁';
 
+/** What to actually CALL a trip everywhere it's shown (event rows, the
+ * Calendar, Confirm/invite-preview screens) — the user's own chosen title
+ * when they set one, else the destination's label, same fallback chain
+ * every one of those spots used to duplicate individually. */
+export function tripTitle(trip: { title?: string | null; destination: { label?: string } }): string {
+  return trip.title?.trim() || trip.destination.label || 'Destination';
+}
+
 // --- recurrence ------------------------------------------------------------
 // Weekday indices are 0=Sun .. 6=Sat (matching JS Date.getDay()).
 export const DAY_INITIALS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
