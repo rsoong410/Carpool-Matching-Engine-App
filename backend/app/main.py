@@ -297,6 +297,20 @@ class ProfileUpdate(BaseModel):
             raise ValueError("photo is too large")
         return v
 
+    @field_validator("avatar_emoji")
+    @classmethod
+    def _cap_avatar_emoji(cls, v: str | None) -> str | None:
+        # A single emoji is a few chars at most (even a ZWJ sequence stays
+        # well under this). Cap it so a malicious/buggy client can't store a
+        # huge string that bloats every response this profile appears in.
+        # The client picks from a fixed emoji list; this is a server-side
+        # backstop, paired with esc() in the map WebView (CarpoolMap) which
+        # is the actual XSS defense — a short unescaped value would still be
+        # injectable, so both matter.
+        if v is not None and len(v) > 16:
+            raise ValueError("avatar is invalid")
+        return v
+
 
 class ContactOut(BaseModel):
     """A carpool member's shareable contact card (shown only to co-members)."""
@@ -1719,6 +1733,18 @@ def respond_request(request_id: str, req: RespondRequest) -> dict[str, bool]:
         r = db.get_request(request_id)
         if r is None:
             raise HTTPException(404, "no such request for this driver")
+        # A request only ever moves pending -> accepted. Re-accepting one
+        # that's since been declined, cancelled, or already accepted would
+        # skip the feasibility re-check below (which is deliberately scoped
+        # to the pending->accepted transition) and could resurrect a stale
+        # link against a car that's since filled up or an event that's gone
+        # — e.g. a driver who declines a rider, fills the car with others,
+        # then taps a stale "accept" would silently overfill it. Reject any
+        # non-pending accept outright. (set_request_status enforces the same
+        # 'pending' guard at the DB level, so two racing accepts can't both
+        # win either.)
+        if r["status"] != "pending":
+            raise HTTPException(409, "this request is no longer pending — it can't be accepted")
         driver_ev = db.get_event(r["driver_event_id"])
         rider_ev = db.get_event(r["rider_event_id"])
         # Belt-and-suspenders alongside `cancel_pending_requests_for_event`
@@ -1730,12 +1756,7 @@ def respond_request(request_id: str, req: RespondRequest) -> dict[str, bool]:
         # with nothing real on the other end).
         if db.is_completed_early(r["driver_event_id"]) or db.is_completed_early(r["rider_event_id"]):
             raise HTTPException(409, "this ride was already marked done on one side and can no longer be accepted")
-        # Only check on a genuine pending->accepted transition — `current`
-        # below is "already-accepted riders," which would already include
-        # THIS rider on an idempotent re-accept (a double-tap), double
-        # counting their seat/detour and rejecting a request that's already
-        # fine.
-        if r["status"] == "pending" and driver_ev is not None and rider_ev is not None:
+        if driver_ev is not None and rider_ev is not None:
             driver_trip = _named(driver_ev[0], driver_ev[2])
             new_rider = _named(rider_ev[0], rider_ev[2])
             current = _riders_from_requests(

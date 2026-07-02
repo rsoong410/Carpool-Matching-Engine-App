@@ -1807,6 +1807,55 @@ def test_completed_ride_no_longer_shows_up_as_a_candidate():
     client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
 
 
+def test_declined_request_cannot_be_re_accepted_bypassing_feasibility():
+    """A request only moves pending -> accepted. Once declined (or cancelled),
+    a stale/duplicate "accept" must be rejected rather than silently flipping
+    it back to accepted — which would bypass the feasibility re-check (that
+    check is scoped to the pending->accepted transition) and could overfill
+    the car or resurrect a ghost match."""
+    drv = client.post("/signup", json={"username": f"reaccept-d-{os.getpid()}", "password": "secret"}).json()
+    rdr = client.post("/signup", json={"username": f"reaccept-r-{os.getpid()}", "password": "secret"}).json()
+    drv_event = client.post("/events", json={
+        "owner": drv["token"], "days": [],
+        "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
+    }).json()
+    rider_event = client.post("/events", json={
+        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK),
+    }).json()
+    client.post("/requests", json={
+        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
+    })
+    req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
+
+    # Driver declines.
+    assert client.post(f"/requests/{req_id}/respond",
+                       json={"owner": drv["token"], "decision": "decline"}).status_code == 200
+
+    # A stale/second "accept" on the now-declined request is rejected, not
+    # silently flipped back to accepted.
+    resp = client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
+    assert resp.status_code == 409
+
+    # The rider still has no confirmed ride.
+    rider_now = client.get("/events", params={"owner": rdr["token"]}).json()["events"][0]
+    assert rider_now["request_status"] != "accepted"
+
+    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
+    client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
+
+
+def test_avatar_emoji_length_is_capped():
+    """A backstop against a client storing a huge avatar_emoji string that
+    would bloat every response the profile appears in (the real XSS defense
+    is esc() in the map WebView; this just bounds the size)."""
+    u = client.post("/signup", json={"username": f"avatarcap-{os.getpid()}", "password": "secret"}).json()
+    ok = client.put("/profile", json={"owner": u["token"], "avatar_emoji": "😎"})
+    assert ok.status_code == 200
+    assert ok.json()["avatar_emoji"] == "😎"
+    too_long = client.put("/profile", json={"owner": u["token"], "avatar_emoji": "x" * 100})
+    assert too_long.status_code == 422
+
+
 def test_marking_done_auto_declines_a_still_pending_request():
     """Reproduces a real ghost-match bug: a driver marks their event done
     while a rider's request is still PENDING (never accepted). The pending

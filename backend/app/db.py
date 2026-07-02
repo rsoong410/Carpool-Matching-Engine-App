@@ -912,12 +912,21 @@ def list_incoming_requests(driver_owner: str, status: str = "pending") -> list[s
 
 
 def set_request_status(request_id: str, decider_owner: str, status: str) -> bool:
-    """Accept/decline a request — only the DECIDER (the non-initiator) may do it."""
+    """Accept/decline a request — only the DECIDER (the non-initiator) may do it.
+
+    Guarded to only transition a still-PENDING request: accepting/declining is
+    a pending->resolved move, so a declined/cancelled/already-accepted row must
+    never be flipped by a stale or racing call (that would bypass the accept
+    endpoint's feasibility re-check and could resurrect a ghost match). Every
+    caller creates or expects a pending row, so this guard changes no legitimate
+    flow; it just closes the transition off from stale input.
+    """
     conn = _connect()
     try:
         cur = conn.execute(
             """UPDATE requests SET status = ?
                WHERE id = ?
+                 AND status = 'pending'
                  AND ((initiated_by='rider' AND driver_owner=?)
                       OR (initiated_by='driver' AND rider_owner=?))""",
             (status, request_id, decider_owner, decider_owner),

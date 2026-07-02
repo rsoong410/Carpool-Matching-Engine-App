@@ -173,12 +173,19 @@ function buildHtml(
       const tailH = 6;
       const ringColor = '#fff';
       const ringW = 1.5;
+      // Both photoB64 and avatarEmoji are user-controlled profile fields that
+      // land in raw divIcon HTML (a style attribute and an element's text) --
+      // esc() them, or a crafted value (e.g. an avatar_emoji of
+      // "img src=x onerror=..." markup, or a photo string with a stray quote)
+      // would inject handlers into every viewer's map WebView. initial is
+      // already escaped by the caller. esc(null/undefined) returns '' so the
+      // photo/avatar/initial fallback order is preserved.
       const fill = photoB64
-        ? 'background-image:url(data:image/jpeg;base64,' + photoB64 + ');'
+        ? 'background-image:url(data:image/jpeg;base64,' + esc(photoB64) + ');'
         : avatarEmoji
         ? 'background:#f1f5f9;'
         : 'background:#9ca3af;';
-      const inner = photoB64 ? '' : (avatarEmoji || initial || '?');
+      const inner = photoB64 ? '' : (esc(avatarEmoji) || initial || '?');
       const html =
         '<div class="pin-wrap' + (isMe ? ' me' : '') + '">'
         + '<div class="pin-circle" style="width:' + size + 'px;height:' + size + 'px;'
