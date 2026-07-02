@@ -1,0 +1,7 @@
+# Engine + API dependencies. We only need pydantic today;
+# fastapi/uvicorn/httpx come into play in later steps.
+pydantic>=2.6
+# fastapi>=0.110      # uncomment when we build the API
+# uvicorn[standard]   # uncomment when we build the API
+# httpx>=0.27         # uncomment when we add the OSRM router
+pytest>=8             # dev: run `python -m pytest` from backend/

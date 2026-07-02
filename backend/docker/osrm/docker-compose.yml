@@ -1,0 +1,41 @@
+# Self-hosted OSRM (Open Source Routing Machine) server for carpool's road
+# routing — replaces the rate-limited public demo server at
+# router.project-osrm.org. See ../../README.md "Self-hosting OSRM" for the
+# full one-time setup walkthrough; short version:
+#
+#   cd backend/docker/osrm
+#   curl -L -o map.osm.pbf <a .osm.pbf extract covering your area>
+#   docker compose run --rm osrm-extract
+#   docker compose run --rm osrm-partition
+#   docker compose run --rm osrm-customize
+#   docker compose up -d osrm-routed
+#
+# Then point the backend at it:
+#
+#   export OSRM_BASE_URL=http://localhost:5000
+#
+# Re-run the extract/partition/customize steps whenever map.osm.pbf changes
+# (e.g. you swap in a different region's extract).
+
+services:
+  osrm-extract:
+    image: osrm/osrm-backend
+    volumes: ["./:/data"]
+    command: osrm-extract -p /opt/car.lua /data/map.osm.pbf
+
+  osrm-partition:
+    image: osrm/osrm-backend
+    volumes: ["./:/data"]
+    command: osrm-partition /data/map.osrm
+
+  osrm-customize:
+    image: osrm/osrm-backend
+    volumes: ["./:/data"]
+    command: osrm-customize /data/map.osrm
+
+  osrm-routed:
+    image: osrm/osrm-backend
+    volumes: ["./:/data"]
+    ports: ["5000:5000"]
+    command: osrm-routed --algorithm mld /data/map.osrm
+    restart: unless-stopped
