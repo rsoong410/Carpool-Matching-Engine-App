@@ -17,7 +17,8 @@
 import { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { DAY_NAMES, hhmmRange, ICON_DRIVER, ICON_RIDER, MONTH_NAMES, windowStr } from './theme';
+import { isConfirmedEvent, scheduleLines } from './eventStatus';
+import { DAY_NAMES, ICON_DRIVER, ICON_RIDER, MONTH_NAMES } from './theme';
 import { EventOut } from './types';
 
 function startOfMonth(d: Date): Date {
@@ -48,44 +49,9 @@ function eventOccursOn(e: EventOut, date: Date): boolean {
   return e.days.includes(date.getDay());
 }
 
-/** Same confirmed/unconfirmed signal used by the main list's Confirmed/
- * Unconfirmed split — duplicated here rather than imported from App.tsx to
- * avoid a circular import (App.tsx is this component's consumer). A
- * driver's OWN trip is always real regardless of riders; only a pending ask
- * awaiting the driver's OWN decision makes it "unconfirmed." */
-function isConfirmedEvent(e: EventOut): boolean {
-  return e.trip.role === 'driver'
-    // A locked-in car with at least one real accepted rider stays
-    // Confirmed even if another separate ask is still pending — that's a
-    // distinct concern (see pending_request_count), not a reason to
-    // demote a real, already-happening carpool.
-    ? (e.your_carpool?.riders.length ?? 0) > 0 || e.pending_request_count === 0
-    : e.request_status === 'accepted';
-}
-
-/** Once matched, the engine has already picked one specific feasible
- * schedule (not just "the earliest possible") — show that, labeled
- * "Planned" since it's still the engine's pick, not something the driver
- * has live-confirmed they're actually doing. Pre-match, there's no fixed
- * time yet, so the full window is the honest thing to show instead. */
-function scheduleLines(e: EventOut): { leaveLabel: string; leave: string; arriveLabel: string; arrive: string } {
-  const cp = e.your_carpool;
-  if (isConfirmedEvent(e) && cp) {
-    let leave: string;
-    if (e.trip.role === 'driver') {
-      const depart = cp.timeline[0];
-      leave = depart ? hhmmRange(depart.time, depart.time_latest) : windowStr(e.trip.pickup);
-    } else {
-      const idx = cp.riders.findIndex((r) => r.id === e.trip.id);
-      const myStop = idx >= 0 ? cp.timeline[idx + 1] : null;
-      leave = myStop ? hhmmRange(myStop.time, myStop.time_latest) : windowStr(e.trip.pickup);
-    }
-    const arriveStop = cp.timeline[cp.timeline.length - 1];
-    const arrive = arriveStop ? hhmmRange(arriveStop.time, arriveStop.time_latest) : windowStr(e.trip.arrival);
-    return { leaveLabel: 'Planned leave', leave, arriveLabel: 'Planned arrival', arrive };
-  }
-  return { leaveLabel: 'Leave', leave: windowStr(e.trip.pickup), arriveLabel: 'Arrive', arrive: windowStr(e.trip.arrival) };
-}
+// isConfirmedEvent / scheduleLines now live in ./eventStatus, shared with
+// App.tsx's main list — see that file for the docs (this used to be a
+// deliberate duplicate, to dodge a circular import with App.tsx).
 
 function statusLabel(e: EventOut): { text: string; color: string } {
   if (e.completed_early) return { text: '✓ Done', color: '#15803d' };

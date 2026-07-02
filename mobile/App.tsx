@@ -69,6 +69,7 @@ import { CalendarTab } from './src/CalendarTab';
 import { CarpoolMap } from './src/CarpoolMap';
 import { ChatListModal } from './src/ChatListModal';
 import { ChatModal } from './src/ChatModal';
+import { isConfirmedEvent, scheduleLines } from './src/eventStatus';
 import { LoginScreen } from './src/LoginScreen';
 import { ProfileScreen } from './src/ProfileScreen';
 import {
@@ -323,25 +324,6 @@ function statusOf(e: EventOut): { text: string; color: string } {
     : { text: 'No match', color: '#b45309' };
 }
 
-/** Is this event fully confirmed — a driver's OWN trip is always real and
- * happening regardless of riders (only a pending ask awaiting the driver's
- * OWN decision makes it "unconfirmed" — riders are a bonus, not what makes
- * the trip real); a rider's event is confirmed once their request is
- * accepted. Drives the main screen's Confirmed/Unconfirmed split (see
- * `groupEventsByConfirmation`). */
-export function isConfirmedEvent(e: EventOut): boolean {
-  return e.trip.role === 'driver'
-    // Confirmed once there's at least one REAL accepted rider (a locked-in
-    // car doesn't become "unconfirmed" just because someone else also has
-    // an ask pending — that's still worth surfacing, via
-    // pending_request_count elsewhere, but it's a separate concern from
-    // "is this car real"). With zero accepted riders, it's confirmed only
-    // when there's nothing outstanding either (a brand-new event); a
-    // pending ask with nobody accepted yet is genuinely undecided.
-    ? (e.your_carpool?.riders.length ?? 0) > 0 || e.pending_request_count === 0
-    : e.request_status === 'accepted';
-}
-
 /** Has this event's window already passed? Only meaningful for a ONE-TIME
  * event (`days: []`) — a recurring event has no end date, so it's never
  * "past" (and "mark ride as done" doesn't apply to it either — it repeats
@@ -431,31 +413,12 @@ function EventRow({
   // pickup/arrival window, which used to read as "leave at the earliest
   // time," misleading for a rider whose real pickup could land anywhere in
   // that window. Pre-match, there's genuinely no fixed time yet, so the
-  // window itself (both ends) is the honest thing to show.
-  const cp = event.your_carpool;
-  const confirmedSchedule = isConfirmedEvent(event) && cp ? cp : null;
-  // "Planned" — even once matched, this is still the ENGINE's chosen
-  // schedule, not something the driver has live-confirmed they're actually
-  // doing, so it shouldn't read as a guarantee.
-  const leaveLabel = confirmedSchedule ? 'Planned leave' : 'Leave';
-  const arriveLabel = confirmedSchedule ? 'Planned arrival' : 'Arrive';
-  let leaveLine: string;
-  let arriveLine: string;
-  if (confirmedSchedule) {
-    if (isDriverRow) {
-      const depart = confirmedSchedule.timeline[0];
-      leaveLine = depart ? hhmmRange(depart.time, depart.time_latest) : windowStr(trip.pickup);
-    } else {
-      const idx = confirmedSchedule.riders.findIndex((r) => r.id === trip.id);
-      const myStop = idx >= 0 ? confirmedSchedule.timeline[idx + 1] : null;
-      leaveLine = myStop ? hhmmRange(myStop.time, myStop.time_latest) : windowStr(trip.pickup);
-    }
-    const arrive = confirmedSchedule.timeline[confirmedSchedule.timeline.length - 1];
-    arriveLine = arrive ? hhmmRange(arrive.time, arrive.time_latest) : windowStr(trip.arrival);
-  } else {
-    leaveLine = windowStr(trip.pickup);
-    arriveLine = windowStr(trip.arrival);
-  }
+  // window itself (both ends) is the honest thing to show. "Planned" —
+  // even once matched, this is still the ENGINE's chosen schedule, not
+  // something the driver has live-confirmed they're actually doing, so it
+  // shouldn't read as a guarantee. (Same logic as CalendarTab's own
+  // schedule line — see src/eventStatus.ts.)
+  const { leaveLabel, leave: leaveLine, arriveLabel, arrive: arriveLine } = scheduleLines(event);
   // A persistent count, not a "new since you last looked" diff — it used to
   // disappear the moment you opened the event (acknowledging it), which read
   // as "the match vanished" once you later cancelled on someone, even though
@@ -2110,14 +2073,27 @@ function EventDetailBody({
   // Driver's reorder/preview list: riders already in the car PLUS anyone still
   // pending a decision — so they can compare orders before (or instead of)
   // accepting, not just among the undecided.
+  //
+  // `cp.riders` and `pendingRequests` come from two separately-refreshed
+  // pieces of state (this event's own snapshot vs. the shared `incoming`
+  // list) — right after accepting someone, a stale in-flight poll that
+  // started before the accept can resolve afterward and briefly re-add the
+  // same rider event id to `pendingRequests` even though `cp.riders` already
+  // shows them accepted. Filtering pendingRequests down to ids NOT already
+  // accepted (rather than trusting both lists are mutually exclusive) avoids
+  // handing a duplicate riderEventId to React as a list key, which crashed
+  // this section right after an accept.
+  const acceptedRiderIds = new Set(cp?.riders.map((r) => r.id) ?? []);
   const previewMembers: PreviewMember[] = isDriver
     ? [
         ...(cp?.riders.map((r) => ({ riderEventId: r.id, username: r.family, status: 'accepted' as const })) ?? []),
-        ...pendingRequests.map((r) => ({
-          riderEventId: r.rider_event_id,
-          username: r.counterpart_username ?? 'A rider',
-          status: 'pending' as const,
-        })),
+        ...pendingRequests
+          .filter((r) => !acceptedRiderIds.has(r.rider_event_id))
+          .map((r) => ({
+            riderEventId: r.rider_event_id,
+            username: r.counterpart_username ?? 'A rider',
+            status: 'pending' as const,
+          })),
       ]
     : [];
   // The reorder/preview section needs 2+ members — the backend's
