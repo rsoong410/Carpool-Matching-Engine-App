@@ -85,11 +85,21 @@ const DOT_COLOR = { past: '#9ca3af', confirmed: '#15803d', unconfirmed: '#b45309
  * green/amber for what's still upcoming. Capped at 2 dots so a busy day
  * never grows a cluttered row. */
 function dayDotColors(dayEvents: EventOut[], date: Date): string[] {
-  const cats = new Set<keyof typeof DOT_COLOR>();
+  // Ordered left-to-right by time of day (each category's EARLIEST event),
+  // not by a fixed category priority — a past event earlier today followed
+  // by a confirmed one later reads as gray-then-green, matching the actual
+  // order they happen in, not always "confirmed first."
+  const catTime = new Map<keyof typeof DOT_COLOR, string>();
   dayEvents.forEach((e) => {
-    cats.add(eventTimePassedOn(e, date) ? 'past' : isConfirmedEvent(e) ? 'confirmed' : 'unconfirmed');
+    const cat = eventTimePassedOn(e, date) ? 'past' : isConfirmedEvent(e) ? 'confirmed' : 'unconfirmed';
+    const t = e.trip.pickup.earliest.slice(11, 16); // "HH:MM"
+    const earliestSoFar = catTime.get(cat);
+    if (earliestSoFar === undefined || t < earliestSoFar) catTime.set(cat, t);
   });
-  return (['confirmed', 'unconfirmed', 'past'] as const).filter((c) => cats.has(c)).slice(0, 2).map((c) => DOT_COLOR[c]);
+  return [...catTime.entries()]
+    .sort((a, b) => a[1].localeCompare(b[1]))
+    .slice(0, 2)
+    .map(([cat]) => DOT_COLOR[cat]);
 }
 
 export function CalendarTab({

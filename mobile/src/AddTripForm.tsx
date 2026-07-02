@@ -730,19 +730,31 @@ export function AddTripForm({
   // +30 min, arrive-from is +30 min (same instant as leave-to), arrive-to is
   // +60 min. Only fires once the typed text actually parses as a time — a
   // half-typed value leaves the rest alone rather than snapping to weird
-  // intermediate numbers. The user can still freely override any of the
-  // derived fields afterward; this only runs again if they go back and
-  // change the leave-from field itself.
+  // intermediate numbers.
+  //
+  // Only overwrites a field the user hasn't manually edited yet — previously
+  // this unconditionally overwrote all three every time leave-from changed,
+  // so manually typing a custom leave-to/arrive-from/arrive-to and THEN
+  // tweaking leave-from again silently threw the manual edit away. Once a
+  // field has been touched directly, leave-from's auto-fill leaves it alone
+  // for the rest of this form session.
+  const touchedTimeFields = useRef<Set<'pickupL' | 'arriveE' | 'arriveL'>>(new Set()).current;
   function applyPickupEDerived(hhmmText: string, ap: Meridiem) {
     const p = parse12(hhmmText);
     if (!p) return;
     const base = mins12(p, ap);
-    const pl = partsFromMins(base + 30);
-    const ae = partsFromMins(base + 30);
-    const al = partsFromMins(base + 60);
-    setPickupL(pl.hhmm); setPickupLAP(pl.ap);
-    setArriveE(ae.hhmm); setArriveEAP(ae.ap);
-    setArriveL(al.hhmm); setArriveLAP(al.ap);
+    if (!touchedTimeFields.has('pickupL')) {
+      const pl = partsFromMins(base + 30);
+      setPickupL(pl.hhmm); setPickupLAP(pl.ap);
+    }
+    if (!touchedTimeFields.has('arriveE')) {
+      const ae = partsFromMins(base + 30);
+      setArriveE(ae.hhmm); setArriveEAP(ae.ap);
+    }
+    if (!touchedTimeFields.has('arriveL')) {
+      const al = partsFromMins(base + 60);
+      setArriveL(al.hhmm); setArriveLAP(al.ap);
+    }
   }
   function onPickupEChange(text: string) {
     setPickupE(text);
@@ -752,6 +764,12 @@ export function AddTripForm({
     setPickupEAP(ap);
     applyPickupEDerived(pickupE, ap);
   }
+  function onPickupLChange(text: string) { touchedTimeFields.add('pickupL'); setPickupL(text); }
+  function onPickupLAp(ap: Meridiem) { touchedTimeFields.add('pickupL'); setPickupLAP(ap); }
+  function onArriveEChange(text: string) { touchedTimeFields.add('arriveE'); setArriveE(text); }
+  function onArriveEAp(ap: Meridiem) { touchedTimeFields.add('arriveE'); setArriveEAP(ap); }
+  function onArriveLChange(text: string) { touchedTimeFields.add('arriveL'); setArriveL(text); }
+  function onArriveLAp(ap: Meridiem) { touchedTimeFields.add('arriveL'); setArriveLAP(ap); }
   function validate(): {
     pe: number; pl: number; ae: number; al: number; pickupYmd: string; arrivalYmd: string;
   } | null {
@@ -1304,7 +1322,7 @@ export function AddTripForm({
             <Text style={styles.label}>{ICON_DRIVER} Leave home between</Text>
             <TimeRange
               from={pickupE} fromAp={pickupEAP} to={pickupL} toAp={pickupLAP}
-              onFrom={onPickupEChange} onFromAp={onPickupEAp} onTo={setPickupL} onToAp={setPickupLAP}
+              onFrom={onPickupEChange} onFromAp={onPickupEAp} onTo={onPickupLChange} onToAp={onPickupLAp}
               fromPlaceholder={defaults.pickupE.hhmm} toPlaceholder={defaults.pickupL.hhmm}
               fromInvalid={errorField === 'pickup'} toInvalid={errorField === 'pickup'}
             />
@@ -1313,7 +1331,7 @@ export function AddTripForm({
             <Text style={styles.label}>{ICON_DEST} Arrive between</Text>
             <TimeRange
               from={arriveE} fromAp={arriveEAP} to={arriveL} toAp={arriveLAP}
-              onFrom={setArriveE} onFromAp={setArriveEAP} onTo={setArriveL} onToAp={setArriveLAP}
+              onFrom={onArriveEChange} onFromAp={onArriveEAp} onTo={onArriveLChange} onToAp={onArriveLAp}
               fromPlaceholder={defaults.arriveE.hhmm} toPlaceholder={defaults.arriveL.hhmm}
               fromInvalid={errorField === 'arrive'} toInvalid={errorField === 'arrive'}
             />

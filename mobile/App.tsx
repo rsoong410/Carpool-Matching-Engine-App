@@ -1779,23 +1779,27 @@ function DetailModal({
             </Pressable>
           </View>
           <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
-            {/* Shared trip facts */}
-            {!isReq && <DetailRow label="From" value={viewerHome?.label ?? 'Home'} />}
-            <DetailRow label="Destination" value={trip.destination.label ?? '—'} />
-            {!isReq && (
-              <DetailRow
-                label="Date"
-                value={
-                  detail.event.days.length === 0
+            {/* Shared trip facts — same compact-card language as the
+                Confirm/invite-preview screens, instead of a long list of
+                individual label/value rows. */}
+            <View style={styles.tripSummaryCard}>
+              {!isReq && <Text style={styles.tripSummaryLine}>🏠 From: {viewerHome?.label ?? 'Home'}</Text>}
+              <Text style={styles.tripSummaryLine}>{ICON_DEST} {trip.destination.label ?? '—'}</Text>
+              {!isReq && (
+                <Text style={styles.tripSummaryLine}>
+                  📅 {detail.event.days.length === 0
                     ? dateLabel(trip.pickup.earliest)
-                    : nextOccurrenceLabel(detail.event.days)
-                }
-              />
-            )}
-            {!isReq && <DetailRow label="Repeats" value={recurrenceLabel(detail.event.days)} />}
-            <DetailRow label={trip.role === 'driver' ? 'Departs' : 'Pickup'} value={windowStr(trip.pickup)} />
-            <DetailRow label="Arrive by" value={hhmm(trip.arrival.latest)} />
-            <DetailRow label={trip.role === 'driver' ? 'Seats for others' : 'Party size'} value={String(trip.seats)} />
+                    : nextOccurrenceLabel(detail.event.days)}
+                  {' · '}{recurrenceLabel(detail.event.days)}
+                </Text>
+              )}
+              <Text style={styles.tripSummaryLine}>
+                {trip.role === 'driver' ? 'Departs' : 'Pickup'} {windowStr(trip.pickup)} · Arrive by {hhmm(trip.arrival.latest)}
+              </Text>
+              <Text style={styles.tripSummaryLine}>
+                {trip.role === 'driver' ? 'Seats for others' : 'Party size'}: {trip.seats}
+              </Text>
+            </View>
 
             {isReq ? (
               <>
@@ -2972,7 +2976,7 @@ export default function App() {
         const code = redeemCodeToUse;
         try {
           await redeemInvite(ownerId, code, created.id);
-          Alert.alert('You’re confirmed! 🎉', 'Your new event was created and the ride is already booked — no waiting on an accept.');
+          Alert.alert('Ride accepted!');
         } catch (e) {
           Alert.alert('Event added', `But redeeming the code failed: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -4023,6 +4027,11 @@ const styles = StyleSheet.create({
   liveLocation: { fontSize: 13, color: '#1f2937', fontFamily: 'Nunito_600SemiBold', fontWeight: '600', marginTop: 6 },
   star: { fontSize: 28, color: '#f59e0b' },
 
+  tripSummaryCard: {
+    backgroundColor: '#eef2ff', borderRadius: 14, padding: 18,
+    borderWidth: 1, borderColor: '#c7d2fe', marginBottom: 4,
+  },
+  tripSummaryLine: { fontSize: 15, color: '#4338ca', marginTop: 4, lineHeight: 21 },
   editEventBtn: { alignSelf: 'flex-end', marginTop: 10 },
   editEventBtnText: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   detailStatus: { marginTop: 14, borderWidth: 1, borderRadius: 10, padding: 12 },
