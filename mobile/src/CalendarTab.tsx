@@ -18,7 +18,7 @@ import { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { isConfirmedEvent, scheduleLines } from './eventStatus';
-import { DAY_NAMES, ICON_DRIVER, ICON_RIDER, MONTH_NAMES, tripTitle } from './theme';
+import { DAY_NAMES, ICON_DEST, ICON_DRIVER, ICON_RIDER, MONTH_NAMES, tripTitle } from './theme';
 import { EventOut } from './types';
 
 function startOfMonth(d: Date): Date {
@@ -239,6 +239,11 @@ function EventListRow({ event: e, past = false, onPress }: { event: EventOut; pa
         <Text style={[styles.eventDest, past && styles.eventTextPast]} numberOfLines={1}>
           {tripTitle(e.trip)}
         </Text>
+        {e.trip.title?.trim() && (
+          <Text style={[styles.eventTime, past && styles.eventTextPast]} numberOfLines={1}>
+            {ICON_DEST} {e.trip.destination.label}
+          </Text>
+        )}
         <Text style={[styles.eventTime, past && styles.eventTextPast]}>
           {sched.leaveLabel} {sched.leave}
         </Text>

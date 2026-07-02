@@ -606,6 +606,11 @@ export function AddTripForm({
   // to hunt for what "Times must look like 7:30" was even talking about.
   const [errorField, setErrorField] = useState<FieldKey | null>(null);
   const scrollRef = useRef<ScrollView>(null);
+  // The Confirm screen's own ScrollView — RN can carry over the previous
+  // screen's scroll offset when this renders (same component, just a
+  // different conditional branch of the same return), landing the user
+  // mid-page instead of at the top. Reset explicitly whenever review opens.
+  const reviewScrollRef = useRef<ScrollView>(null);
   const fieldY = useRef<Partial<Record<FieldKey, number>>>({}).current;
   const onFieldLayout = (key: FieldKey) => (e: { nativeEvent: { layout: { y: number } } }) => {
     fieldY[key] = e.nativeEvent.layout.y;
@@ -829,6 +834,10 @@ export function AddTripForm({
     }
   }
 
+  useEffect(() => {
+    if (reviewing) reviewScrollRef.current?.scrollTo({ y: 0, animated: false });
+  }, [reviewing]);
+
   // Fetch the actual road route for the review screen's map once it opens —
   // best-effort: a failure (offline, OSRM down) just leaves the map without
   // real geometry, which CarpoolMap falls back to a straight line for — but
@@ -906,7 +915,7 @@ export function AddTripForm({
             <Text style={styles.close}>Back</Text>
           </Pressable>
         </View>
-        <ScrollView>
+        <ScrollView ref={reviewScrollRef}>
           {/* One compact summary card instead of a long list of individual
               rows — same visual language as the "Join with invite code" /
               "Editing your event" cards shown one step earlier in this same
@@ -915,7 +924,7 @@ export function AddTripForm({
           <View style={styles.lockedSummary}>
             <Text style={styles.lockedSummaryTitle}>
               {locked
-                ? `${ICON_RIDER} Joining ${prefill?.driverUsername ?? 'a driver'}'s ride`
+                ? `${ICON_RIDER} Joining ${prefill?.title || `${prefill?.driverUsername ?? 'a driver'}'s ride`}`
                 : `${role === 'driver' ? ICON_DRIVER : ICON_RIDER} ${
                     title.trim() || (isEditing ? `Your ${role ?? ''} event` : `New ${role ?? ''} event`)
                   }`}
@@ -924,7 +933,7 @@ export function AddTripForm({
               🏠 {locked ? 'Your home' : 'Home'}: {homeLabel || 'Pinned on map'}
             </Text>
             <Text style={styles.lockedSummaryLine}>
-              {ICON_DEST} {(locked ? prefill?.title : null) || dest?.label || '—'}
+              {ICON_DEST} {dest?.label || '—'}
             </Text>
             <Text style={styles.lockedSummaryLine}>
               📅 {dateStr}{days.length > 0 ? ` · Repeats every ${recurrenceLabel(days)}` : ` · ${recurrenceLabel(days)}`}
@@ -942,52 +951,63 @@ export function AddTripForm({
             </Text>
           </View>
 
-          {pendingHome && dest && (
-            <>
-              <Text style={styles.reviewSectionLabel}>Route</Text>
-              <View style={[styles.reviewMap, { height: 180 }]}>
-                {locked ? (
-                  inviteRoutePreviewLoading ? (
-                    <ActivityIndicator style={{ flex: 1 }} />
-                  ) : inviteRoutePreview?.carpool ? (
-                    <CarpoolMap
-                      trips={[inviteRoutePreview.carpool.driver, ...inviteRoutePreview.carpool.riders]}
-                      carpools={[]}
-                      previewCarpools={[inviteRoutePreview.carpool]}
-                      meId="preview"
-                      selectedId={null}
-                      onSelect={() => {}}
-                      photosById={{
-                        ...Object.fromEntries(
-                          inviteRoutePreview.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string]),
-                        ),
-                        ...(myPhoto ? { preview: myPhoto } : {}),
-                      }}
-                      avatarsById={{
-                        ...Object.fromEntries(
-                          inviteRoutePreview.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string]),
-                        ),
-                        ...(myAvatar ? { preview: myAvatar } : {}),
-                      }}
-                      height={180}
-                    />
-                  ) : (
-                    <View style={styles.reviewRouteFallback}>
-                      <Text style={styles.reviewRouteFallbackText}>
-                        {inviteRoutePreview?.reason ?? "Couldn't load the route with this driver — you can still continue."}
-                      </Text>
-                    </View>
-                  )
-                ) : (() => {
-                  const previewTrip: Trip = {
-                    id: 'me', family: myName || 'You', role: role ?? 'rider',
-                    origin: { lat: pendingHome.lat, lng: pendingHome.lng, label: homeLabel ?? 'Home' },
-                    destination: dest,
-                    pickup: { earliest: '2026-01-01T00:00:00', latest: '2026-01-01T00:00:00' },
-                    arrival: { earliest: '2026-01-01T00:00:00', latest: '2026-01-01T00:00:00' },
-                    seats,
-                  };
-                  return reviewRouteLoading ? (
+          {pendingHome && dest && (() => {
+            // Real times (not placeholders) — shared by the map's preview
+            // trip and the synthesized solo itinerary below.
+            const parsedDate = parseDateUS(dateStr);
+            const pe = parse12(pickupE);
+            const ae = parse12(arriveE);
+            const al = parse12(arriveL);
+            const peMin = pe ? mins12(pe, pickupEAP) : 0;
+            const aeMin = ae ? mins12(ae, arriveEAP) : 0;
+            const alMin = al ? mins12(al, arriveLAP) : 0;
+            const pickupYmd = parsedDate ? ymdStr(parsedDate) : todayDateUS();
+            const arrivalYmd = parsedDate ? ymdStr(aeMin < peMin ? shiftDate(parsedDate, 1) : parsedDate) : pickupYmd;
+            const previewTrip: Trip = {
+              id: 'me', family: myName || 'You', role: role ?? 'rider',
+              origin: { lat: pendingHome.lat, lng: pendingHome.lng, label: homeLabel ?? 'Home' },
+              destination: dest,
+              pickup: { earliest: isoFromMins(peMin, pickupYmd), latest: isoFromMins(peMin, pickupYmd) },
+              arrival: { earliest: isoFromMins(aeMin, arrivalYmd), latest: isoFromMins(alMin, arrivalYmd) },
+              seats,
+            };
+            return (
+              <>
+                <Text style={styles.reviewSectionLabel}>Route</Text>
+                <View style={[styles.reviewMap, { height: 180 }]}>
+                  {locked ? (
+                    inviteRoutePreviewLoading ? (
+                      <ActivityIndicator style={{ flex: 1 }} />
+                    ) : inviteRoutePreview?.carpool ? (
+                      <CarpoolMap
+                        trips={[inviteRoutePreview.carpool.driver, ...inviteRoutePreview.carpool.riders]}
+                        carpools={[]}
+                        previewCarpools={[inviteRoutePreview.carpool]}
+                        meId="preview"
+                        selectedId={null}
+                        onSelect={() => {}}
+                        photosById={{
+                          ...Object.fromEntries(
+                            inviteRoutePreview.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string]),
+                          ),
+                          ...(myPhoto ? { preview: myPhoto } : {}),
+                        }}
+                        avatarsById={{
+                          ...Object.fromEntries(
+                            inviteRoutePreview.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string]),
+                          ),
+                          ...(myAvatar ? { preview: myAvatar } : {}),
+                        }}
+                        height={180}
+                      />
+                    ) : (
+                      <View style={styles.reviewRouteFallback}>
+                        <Text style={styles.reviewRouteFallbackText}>
+                          {inviteRoutePreview?.reason ?? "Couldn't load the route with this driver — you can still continue."}
+                        </Text>
+                      </View>
+                    )
+                  ) : reviewRouteLoading ? (
                     <ActivityIndicator style={{ flex: 1 }} />
                   ) : (
                     <CarpoolMap
@@ -1001,17 +1021,40 @@ export function AddTripForm({
                       avatarsById={myAvatar ? { me: myAvatar } : {}}
                       height={180}
                     />
-                  );
-                })()}
-              </View>
-              {locked && inviteRoutePreview?.carpool && (
-                <>
-                  <Text style={styles.reviewSectionLabel}>Itinerary</Text>
-                  <Timeline timeline={inviteRoutePreview.carpool.timeline} />
-                </>
-              )}
-            </>
-          )}
+                  )}
+                </View>
+                {locked && inviteRoutePreview?.carpool && (
+                  <>
+                    <Text style={styles.reviewSectionLabel}>Itinerary</Text>
+                    <Timeline timeline={inviteRoutePreview.carpool.timeline} />
+                  </>
+                )}
+                {/* Just your own two stops (leave, arrive) — no engine-
+                    computed carpool exists yet to pull a real multi-stop
+                    timeline from (this IS the create-a-brand-new-event
+                    flow), but "no itinerary at all until someone else
+                    joins" reads as if solo trips were second-class. Same
+                    synthesized shape used in the event detail sheet. */}
+                {!locked && (
+                  <>
+                    <Text style={styles.reviewSectionLabel}>Itinerary</Text>
+                    <Timeline
+                      timeline={[
+                        {
+                          kind: 'depart', label: role === 'driver' ? 'You depart' : 'You leave',
+                          time: previewTrip.pickup.earliest, time_latest: null,
+                        },
+                        {
+                          kind: 'arrive', label: dest.label || 'Arrive',
+                          time: previewTrip.arrival.earliest, time_latest: previewTrip.arrival.latest,
+                        },
+                      ]}
+                    />
+                  </>
+                )}
+              </>
+            );
+          })()}
 
           {error && <Text style={styles.error}>{error}</Text>}
 
@@ -1046,9 +1089,9 @@ export function AddTripForm({
              share preference, and visibility are this rider's own choice. */
           <View style={styles.lockedSummary}>
             <Text style={styles.lockedSummaryTitle}>
-              {ICON_RIDER} Joining {prefill?.driverUsername ?? 'a driver'}'s ride
+              {ICON_RIDER} Joining {prefill?.title || `${prefill?.driverUsername ?? 'a driver'}'s ride`}
             </Text>
-            <Text style={styles.lockedSummaryLine}>{ICON_DEST} {prefill?.title || dest?.label}</Text>
+            <Text style={styles.lockedSummaryLine}>{ICON_DEST} {dest?.label}</Text>
             <Text style={styles.lockedSummaryLine}>
               📅 {dateStr}{days.length > 0 ? ` · Repeats every ${recurrenceLabel(days)}` : ` · ${recurrenceLabel(days)}`}
             </Text>

@@ -1610,10 +1610,13 @@ function RedeemInviteModal({
             );
             return (
               <View style={styles.invitePreviewCard}>
+                {preview.trip.title?.trim() && (
+                  <Text style={styles.invitePreviewTitle} numberOfLines={1}>{preview.trip.title}</Text>
+                )}
                 <Text style={styles.invitePreviewLine}>
                   {ICON_DRIVER} {preview.driver_username ?? 'A driver'} · {preview.is_private ? '🔒 Private' : '🌐 Public'}
                 </Text>
-                <Text style={styles.invitePreviewLine}>{ICON_DEST} {tripTitle(preview.trip)}</Text>
+                <Text style={styles.invitePreviewLine}>{ICON_DEST} {preview.trip.destination.label}</Text>
                 {preview.preview_carpool ? (
                   <>
                     <Text style={styles.invitePreviewLine}>
@@ -4110,6 +4113,7 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#c7d2fe',
   },
   invitePreviewLine: { fontSize: 13, color: '#3730a3', fontFamily: 'Nunito_600SemiBold', fontWeight: '600', marginTop: 2 },
+  invitePreviewTitle: { fontSize: 15, color: '#3730a3', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   invitePreviewMap: { borderRadius: 10, overflow: 'hidden', marginTop: 8 },
   invitePreviewHint: { fontSize: 12, color: '#4338ca', marginTop: 6 },
 
