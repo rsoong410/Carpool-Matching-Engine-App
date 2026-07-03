@@ -857,10 +857,11 @@ interface PreviewMember {
 }
 
 /** A driver's combined-route preview for several pending/accepted riders at
- *  once. Lets them reorder pickups (up/down); every move automatically fetches
- *  the resulting route + timeline (no separate "Preview" step). The "Save this
- *  order" button is always available once that auto-preview resolves feasible
- *  and every rider in it is already accepted. */
+ *  once. Reorder arrows sit right on each pickup stop of the itinerary; every
+ *  move automatically fetches the resulting route + timeline (no separate
+ *  "Preview" step). The "Save this order" button appears right below the
+ *  itinerary once that auto-preview resolves feasible, every rider in it is
+ *  already accepted, AND the order actually differs from what's saved. */
 function MultiRiderPreview({
   owner,
   driverEventId,
@@ -875,16 +876,20 @@ function MultiRiderPreview({
   meId: string;
   members: PreviewMember[]; // accepted riders + pending requests for this driver event
   // False when EVERY member is already accepted — the confirmed-carpool
-  // block elsewhere on this screen already shows the real route/itinerary
-  // for that exact same set of people, so rendering it again here would
-  // just be a duplicate. The reorder list + Save button below are still
-  // useful in that case (this is the only place to reorder pickups), just
-  // not a second copy of the map/timeline.
+  // block elsewhere on this screen already shows that same route/map, so
+  // rendering it again here would just be a duplicate. The itinerary (with
+  // reorder arrows) + Save button below are still rendered in that case
+  // (this is the only place to reorder pickups), just not a second map.
   showRoutePreview?: boolean;
   onRefresh: () => void;  // a saved reorder changed the confirmed itinerary
   onDone: () => void;     // saved successfully — close out of this event
 }) {
   const [order, setOrder] = useState<string[]>(members.map((m) => m.riderEventId));
+  // The last order the caller's data actually reflects (i.e. what's really
+  // saved, or the freshly-recomputed baseline after members changed) — the
+  // Save button only shows once `order` drifts away from this via a manual
+  // reorder tap, not just because a new pending request got appended.
+  const [savedOrder, setSavedOrder] = useState<string[]>(members.map((m) => m.riderEventId));
   const [preview, setPreview] = useState<MultiPreview | null>(null);
   const [state, setState] = useState<'loading' | 'idle' | 'error'>('loading');
   const [saving, setSaving] = useState(false);
@@ -900,6 +905,7 @@ function MultiRiderPreview({
       const added = ids.filter((id) => !kept.includes(id));
       const next = [...kept, ...added];
       const unchanged = next.length === cur.length && next.every((id, i) => id === cur[i]);
+      if (!unchanged) setSavedOrder(next);
       return unchanged ? cur : next;
     });
   }, [members]);
@@ -940,6 +946,7 @@ function MultiRiderPreview({
       const result = await reorderPickups(owner, driverEventId, order);
       setPreview(result);
       if (result.feasible) {
+        setSavedOrder(order);
         onRefresh();
         setSaving(false);
         setDone(true);
@@ -967,37 +974,21 @@ function MultiRiderPreview({
   }
 
   // A single member (typically one pending request, nothing accepted yet)
-  // has nothing to reorder — this doubles as "who's in this car" (well,
-  // who WOULD be) rather than a reordering tool in that case.
+  // has nothing to reorder — the up/down arrows on the itinerary below only
+  // render once there's actually something to compare orders against.
   const canReorder = order.length > 1;
+  // Only offer to save once the order the driver is looking at actually
+  // differs from what's really saved — otherwise "Save this order" showed
+  // up unconditionally the instant everyone was accepted, even with nothing
+  // to save.
+  const orderChanged = order.length !== savedOrder.length || order.some((id, i) => id !== savedOrder[i]);
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={styles.sectionTitle}>
         {canReorder
-          ? `Pickup order (${order.length} riders)`
+          ? `Itinerary (${order.length} riders)`
           : allAccepted ? 'Who’s in this car' : 'If you accept'}
       </Text>
-      {order.map((id, i) => {
-        const m = byRiderEventId.get(id);
-        return (
-          <View key={id} style={styles.askRow}>
-            <Text style={styles.askName} numberOfLines={1}>
-              {canReorder ? `${i + 1}. ` : ''}{ICON_RIDER} {m?.username ?? 'A rider'}
-              {m?.status === 'pending' ? ' (pending)' : ''}
-            </Text>
-            {canReorder && (
-              <>
-                <Pressable onPress={() => move(i, -1)} disabled={i === 0} hitSlop={6}>
-                  <Text style={[styles.askCancel, { color: i === 0 ? '#cbd5e1' : '#0f172a' }]}>▲</Text>
-                </Pressable>
-                <Pressable onPress={() => move(i, 1)} disabled={i === order.length - 1} hitSlop={6}>
-                  <Text style={[styles.askCancel, { color: i === order.length - 1 ? '#cbd5e1' : '#0f172a' }]}>▼</Text>
-                </Pressable>
-              </>
-            )}
-          </View>
-        );
-      })}
       {/* Keep showing the PREVIOUS preview (map/timeline/button) while a new
           one loads, just dimmed — collapsing it down to a bare spinner on
           every single reorder tap made the content above shrink and
@@ -1034,10 +1025,13 @@ function MultiRiderPreview({
                   height={200}
                 />
               </View>
-              <Timeline timeline={preview.carpool.timeline} />
             </>
           )}
-          {allAccepted && (
+          <Timeline
+            timeline={preview.carpool.timeline}
+            reorder={canReorder ? { count: order.length, onMove: move } : undefined}
+          />
+          {allAccepted && orderChanged && (
             <Pressable
               onPress={confirmSave}
               disabled={saving || done || state === 'loading'}
@@ -2300,8 +2294,16 @@ function EventDetailBody({
               height={180}
             />
           </View>
-          <Text style={styles.sectionTitle}>Itinerary</Text>
-          <Timeline timeline={cp.timeline} />
+          {/* When the driver can still reorder (2+ members, isDriver),
+              MultiRiderPreview below renders this same itinerary with
+              reorder arrows on it — showing it again here, static, would
+              just be a confusing duplicate. */}
+          {!(isDriver && showMultiPreview) && (
+            <>
+              <Text style={styles.sectionTitle}>Itinerary</Text>
+              <Timeline timeline={cp.timeline} />
+            </>
+          )}
           <CarMembers
             carpool={cp}
             meId={meId}
