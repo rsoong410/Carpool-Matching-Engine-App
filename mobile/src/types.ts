@@ -156,6 +156,9 @@ export interface OutgoingRequest {
   counterpart_owner: string | null; // the driver's account id — chat is keyed by this
   status: 'pending' | 'accepted';
   preview_carpool: Carpool | null; // the route/timeline if this driver accepts
+  // Contact cards (photo/avatar_emoji) for the driver + any other riders
+  // already in preview_carpool.
+  contacts: ContactOut[];
 }
 
 /** One request awaiting MY decision (a rider asking, or a driver inviting). */
@@ -247,6 +250,9 @@ export interface CandidateDriver {
   added_minutes: number | null;
   preview_carpool: Carpool | null;
   contact: ContactOut | null;
+  // Contact cards (photo/avatar_emoji) for everyone else in preview_carpool
+  // besides the viewer — e.g. other already-accepted riders in that car.
+  contacts: ContactOut[];
 }
 
 /** The combined route for several of a driver's riders, in a chosen pickup order. */

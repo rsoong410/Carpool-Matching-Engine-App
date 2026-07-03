@@ -509,6 +509,10 @@ class OutgoingRequest(BaseModel):
     counterpart_owner: str | None = None   # the driver's account id — chat is keyed by this, not request_id
     status: str                        # 'pending' | 'accepted' | 'declined'
     preview_carpool: Carpool | None = None  # the route/timeline if this driver accepts
+    # Contact cards (photo/avatar_emoji) for the driver + any other riders
+    # already in preview_carpool — so the preview map can show everyone's
+    # real avatar instead of falling back to a generic pin.
+    contacts: list[ContactOut] = []
 
 
 class ChatTarget(BaseModel):
@@ -882,27 +886,29 @@ def _event_out(event_id: str, owner: str, days: list[int], trip: Trip) -> EventO
     # nothing to show beyond the "N ride offers" badge — that badge used to
     # be a dead end pointing at the request list above, since `outgoing_rows`
     # deliberately excludes driver-initiated rows (see its docstring).
-    incoming_invites = [
-        OutgoingRequest(
+    incoming_invites = []
+    for r in invite_rows:
+        cp = _accept_preview(r)[0]
+        incoming_invites.append(OutgoingRequest(
             request_id=r["id"], driver_event_id=r["driver_event_id"],
             driver_username=db.get_username(r["driver_owner"]), counterpart_owner=r["driver_owner"],
             status=r["status"],
-            preview_carpool=_accept_preview(r)[0],
-        )
-        for r in invite_rows
-    ]
+            preview_carpool=cp,
+            contacts=_member_contacts(cp, event_id) if cp else [],
+        ))
     outgoing_rows = db.outgoing_for_rider_event(event_id)
-    outgoing = [
-        OutgoingRequest(
+    outgoing = []
+    for r in outgoing_rows:
+        # Full route preview for each PENDING ask, so the rider sees a real
+        # itinerary (not just a name) for everyone they're waiting on.
+        cp = _accept_preview(r)[0] if r["status"] == "pending" else None
+        outgoing.append(OutgoingRequest(
             request_id=r["id"], driver_event_id=r["driver_event_id"],
             driver_username=db.get_username(r["driver_owner"]), counterpart_owner=r["driver_owner"],
             status=r["status"],
-            # Full route preview for each PENDING ask, so the rider sees a real
-            # itinerary (not just a name) for everyone they're waiting on.
-            preview_carpool=_accept_preview(r)[0] if r["status"] == "pending" else None,
-        )
-        for r in outgoing_rows
-    ]
+            preview_carpool=cp,
+            contacts=_member_contacts(cp, event_id) if cp else [],
+        ))
     accepted = next((r for r in outgoing_rows if r["status"] == "accepted"), None)
     pending = [r for r in outgoing_rows if r["status"] == "pending"]
     # The "primary" request the scalar fields point at: the accepted ride if any,
@@ -1007,13 +1013,19 @@ class UpdateEventRequest(BaseModel):
 
 @app.put("/events/{event_id}", response_model=EventOut)
 def update_event(event_id: str, req: UpdateEventRequest) -> EventOut:
-    """Edit one of `owner`'s existing events in place — same id and invite
-    code, new days/trip/visibility. Existing requests linked to this event
-    (pending asks, accepted rides) are left as-is; the next time anyone
-    fetches the event/request, `_event_out`/`_accept_preview` recompute
-    feasibility against the EDITED trip, so an edit that breaks a previously
-    feasible pairing simply stops showing a route rather than needing any
-    cleanup here.
+    """Edit one of `owner`'s existing DRIVER events in place — same id and
+    invite code, new days/trip/visibility. Riders can't edit at all (see the
+    403 below) — only a driver, since their car is what everyone else's
+    seat/route actually depends on.
+
+    Any already-accepted rider who the edit would break — a different day,
+    not enough seats, a time window that no longer fits, or a different
+    destination — blocks the whole edit with a 409 instead of silently
+    saving something that strands them. Pending (not yet accepted) requests
+    are left alone either way; the next time anyone fetches the event/
+    request, `_event_out`/`_accept_preview` recompute feasibility against the
+    EDITED trip, so a pending ask that no longer fits just stops showing a
+    route rather than needing any cleanup here.
 
     Also flags every currently-accepted request linking this event so the
     COUNTERPART gets a "this ride's details changed" notice (see
@@ -1025,45 +1037,53 @@ def update_event(event_id: str, req: UpdateEventRequest) -> EventOut:
     ev = db.get_event(event_id)
     if ev is None or ev[0] != req.owner:
         raise HTTPException(404, "no such event for this owner")
-    role = "driver" if ev[2].role == Role.DRIVER else "rider"
+    if ev[2].role != Role.DRIVER:
+        # Editing used to be allowed on either side, but a rider's edit never
+        # actually re-checked the driver they were already riding with (or
+        # vice versa the other direction) — see the seat-capacity check
+        # below, which now covers the driver side properly. Rather than
+        # having two asymmetric, partially-validated edit paths, only the
+        # driver — the one whose car everyone else's seat/route depends
+        # on — can edit an existing event at all. A rider who needs a
+        # different time/destination/party size cancels and creates a new one.
+        raise HTTPException(403, "only a driver can edit an existing event")
     family = db.get_username(req.owner) or req.trip.family
     trip = req.trip.model_copy(update={"id": event_id, "family": family})
 
-    # Re-validate seat capacity against anyone already ACCEPTED before
-    # persisting the edit. Previously this wasn't checked at all: a driver
-    # could shrink their own seat count below what accepted riders already
-    # occupy, or a rider could grow their own party past what's actually
-    # left in the car, and nothing caught it — the car silently became
-    # overbooked with no error on either side.
-    if role == "driver":
-        accepted_riders = _riders_from_requests(db.requests_by_driver_event(event_id, "accepted"))
-        used = sum(r.seats for r in accepted_riders)
-        if used > trip.seats:
+    # Re-validate against everyone already ACCEPTED before persisting the
+    # edit — previously only seats were checked (and only in one direction),
+    # so a driver could silently break an already-accepted rider's fit by
+    # changing the time, destination, or recurrence with no error raised
+    # anywhere. Now ANY change that a currently-accepted rider can no longer
+    # actually make (different day, seats, time window, or destination) is
+    # rejected outright rather than saved.
+    accepted_rows = db.requests_by_driver_event(event_id, "accepted")
+    accepted_with_days: list[tuple[list[int], Trip]] = []
+    for r in accepted_rows:
+        r_ev = db.get_event(r["rider_event_id"])
+        if r_ev is not None:
+            accepted_with_days.append((r_ev[1], _named(r_ev[0], r_ev[2])))
+    if accepted_with_days:
+        mismatched = [t.family for d, t in accepted_with_days if not days_overlap(req.days, trip, d, t)]
+        if mismatched:
             raise HTTPException(
                 409,
-                f"already-accepted riders need {used} seat{'s' if used != 1 else ''} — "
-                f"can't reduce to {trip.seats}",
+                f"{', '.join(mismatched)} no longer shares a day with this schedule — can't save this edit",
             )
-    else:
-        accepted_row = db.request_for_rider_event(event_id)
-        if accepted_row is not None and accepted_row["status"] == "accepted":
-            driver_ev = db.get_event(accepted_row["driver_event_id"])
-            if driver_ev is not None:
-                other_riders = _riders_from_requests([
-                    r for r in db.requests_by_driver_event(accepted_row["driver_event_id"], "accepted")
-                    if r["rider_event_id"] != event_id
-                ])
-                used = sum(r.seats for r in other_riders) + trip.seats
-                if used > driver_ev[2].seats:
-                    raise HTTPException(
-                        409,
-                        f"the driver only has {driver_ev[2].seats} seat{'s' if driver_ev[2].seats != 1 else ''} — "
-                        f"this party of {trip.seats} would need {used} total in the car",
-                    )
+        riders = [t for _, t in accepted_with_days]
+        new_cp = _confirmed_carpool(trip, riders, with_geometry=False)
+        seated_ids = {r.id for r in new_cp.riders} if new_cp else set()
+        dropped = [t.family for t in riders if t.id not in seated_ids]
+        if dropped:
+            raise HTTPException(
+                409,
+                f"{', '.join(dropped)} no longer fits this trip (time, seats, or destination) — "
+                "can't save this edit",
+            )
 
     if not db.update_event(req.owner, event_id, req.days, trip, req.is_private):
         raise HTTPException(404, "no such event for this owner")
-    db.mark_requests_edited_for_event(event_id, role)
+    db.mark_requests_edited_for_event(event_id, "driver")
     return _event_out(event_id, req.owner, req.days, trip)
 
 
@@ -1196,6 +1216,11 @@ class CandidateDriver(BaseModel):
     added_minutes: float | None = None       # detour this rider adds to that car
     preview_carpool: Carpool | None = None   # the route if this driver took them
     contact: ContactOut | None = None        # the driver's contact card
+    # Contact cards (photo/avatar_emoji) for everyone else in preview_carpool
+    # besides the viewer themselves — e.g. other already-accepted riders —
+    # so the preview map can show every pin's real avatar, not just the
+    # single `contact` above.
+    contacts: list[ContactOut] = []
 
 
 class CandidatesResponse(BaseModel):
@@ -1249,6 +1274,7 @@ def event_candidates(event_id: str, owner: str) -> CandidatesResponse:
                 added_minutes=added,
                 preview_carpool=preview,
                 contact=_contact_for_trip(d_id),
+                contacts=_member_contacts(preview, me.id),
             )
         )
     out.sort(key=lambda c: (c.added_minutes if c.added_minutes is not None else 1e9))
@@ -1530,12 +1556,18 @@ def preview_route(owner: str, rider_event_id: str, driver_event_id: str) -> Cand
     preview = _confirmed_carpool(driver_trip, [*current, rider], with_geometry=True)
     if preview is None or not any(r.id == rider.id for r in preview.riders):
         raise HTTPException(409, "this rider no longer fits that car")
+    # `owner` is whichever party is looking at this preview — exclude THEM
+    # from `contacts` (they already know their own avatar) rather than
+    # always excluding the rider, so this works whether a rider is
+    # confirming a request or a driver is confirming an invite.
+    self_id = rider_event_id if owner == rider_ev[0] else driver_event_id
     return CandidateDriver(
         driver_event_id=driver_event_id,
         driver_username=db.get_username(driver_ev[0]),
         added_minutes=(preview.total_detour_minutes or 0.0) - cur_detour,
         preview_carpool=preview,
         contact=_contact_for_trip(driver_event_id),
+        contacts=_member_contacts(preview, self_id),
     )
 
 
@@ -1601,6 +1633,7 @@ def event_rider_candidates(event_id: str, owner: str) -> CandidatesResponse:
                 added_minutes=(preview.total_detour_minutes or 0.0) - cur_detour,
                 preview_carpool=preview,
                 contact=_contact_for_trip(r_id),
+                contacts=_member_contacts(preview, driver_trip.id),
             )
         )
     out.sort(key=lambda c: (c.added_minutes if c.added_minutes is not None else 1e9))

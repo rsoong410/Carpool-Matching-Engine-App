@@ -2109,20 +2109,33 @@ def test_editing_a_confirmed_event_notifies_the_counterpart():
     client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
 
 
-def test_editing_seats_is_rejected_if_it_would_overbook_the_car():
-    """Reproduces a real bug: driver has 3 seats, an accepted rider grows
-    their own party to 2 (fits fine, 2 <= 3), then the driver tries to
-    shrink their own seat count to 1 — that's now less than the already-
-    accepted rider's 2-seat party, so it must be rejected (409), not
-    silently allowed to leave the car overbooked with no error anywhere."""
-    drv = client.post("/signup", json={"username": f"seatcap-d-{os.getpid()}", "password": "secret"}).json()
+def test_riders_cannot_edit_their_own_event():
+    """Editing is driver-only now — a rider's PUT /events/{id} is rejected
+    outright (403), regardless of whether they have any active request."""
+    rdr = client.post("/signup", json={"username": f"noedit-r-{os.getpid()}", "password": "secret"}).json()
+    rider_event = client.post("/events", json={
+        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK, seats=1),
+    }).json()
+    edited = _me("rider", 37.7570, -122.4275, PARK, seats=2)
+    resp = client.put(f"/events/{rider_event['id']}", json={"owner": rdr["token"], "days": [], "trip": edited})
+    assert resp.status_code == 403
+    client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
+
+
+def test_driver_edit_is_rejected_if_it_would_break_an_accepted_rider():
+    """Driver has 3 seats and one accepted rider. Any edit that the accepted
+    rider can no longer actually make with — fewer seats, a shifted time
+    window, or a different destination — must be rejected (409), not
+    silently saved and leave the rider stranded with no error anywhere. An
+    edit that doesn't touch anything the rider relies on still goes through."""
+    drv = client.post("/signup", json={"username": f"editcap-d-{os.getpid()}", "password": "secret"}).json()
     drv_event = client.post("/events", json={
         "owner": drv["token"], "days": [],
         "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
     }).json()
-    rdr = client.post("/signup", json={"username": f"seatcap-r-{os.getpid()}", "password": "secret"}).json()
+    rdr = client.post("/signup", json={"username": f"editcap-r-{os.getpid()}", "password": "secret"}).json()
     rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK, seats=1),
+        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK, seats=2),
     }).json()
     client.post("/requests", json={
         "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
@@ -2130,45 +2143,28 @@ def test_editing_seats_is_rejected_if_it_would_overbook_the_car():
     req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
     client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
 
-    # Rider grows their own party to 2 — still fits (2 <= 3 seats).
-    grown_trip = _me("rider", 37.7570, -122.4275, PARK, seats=2)
-    grow = client.put(f"/events/{rider_event['id']}", json={"owner": rdr["token"], "days": [], "trip": grown_trip})
-    assert grow.status_code == 200
-    assert grow.json()["trip"]["seats"] == 2
-
-    # Driver tries to shrink their own seats to 1 — rejected: the already-
-    # accepted rider now needs 2, more than the proposed capacity.
+    # Shrink seats below the already-accepted rider's party of 2 — rejected.
     shrunk_trip = _me("driver", 37.7560, -122.4290, PARK, seats=1)
     shrink = client.put(f"/events/{drv_event['id']}", json={"owner": drv["token"], "days": [], "trip": shrunk_trip})
     assert shrink.status_code == 409
-
-    # The driver's seat count is unchanged — the rejected edit didn't
-    # partially apply.
     drv_now = client.get("/events", params={"owner": drv["token"]}).json()["events"][0]
-    assert drv_now["trip"]["seats"] == 3
+    assert drv_now["trip"]["seats"] == 3  # rejected edit didn't partially apply
 
-    # A rider trying to grow PAST what's actually left is also rejected —
-    # driver has 3 seats total, nothing else accepted, but a party of 4
-    # alone already exceeds the car.
-    rdr2 = client.post("/signup", json={"username": f"seatcap-r2-{os.getpid()}", "password": "secret"}).json()
-    rider2_event = client.post("/events", json={
-        "owner": rdr2["token"], "days": [], "trip": _me("rider", 37.7580, -122.4260, PARK, seats=1),
-    }).json()
-    client.post("/requests", json={
-        "owner": rdr2["token"], "rider_event_id": rider2_event["id"], "driver_event_id": drv_event["id"],
-    })
-    req2_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
-    client.post(f"/requests/{req2_id}/respond", json={"owner": drv["token"], "decision": "decline"})
-    oversized_trip = _me("rider", 37.7580, -122.4260, PARK, seats=4)
-    grow2 = client.put(f"/events/{rider2_event['id']}", json={"owner": rdr2["token"], "days": [], "trip": oversized_trip})
-    # Not accepted (declined above), so the capacity check doesn't apply —
-    # editing a non-accepted event is always allowed; feasibility is only
-    # enforced once something's actually confirmed.
-    assert grow2.status_code == 200
+    # Move the destination somewhere the accepted rider isn't headed — rejected.
+    moved_trip = _me("driver", 37.7560, -122.4290, SCHOOL, seats=3)
+    moved = client.put(f"/events/{drv_event['id']}", json={"owner": drv["token"], "days": [], "trip": moved_trip})
+    assert moved.status_code == 409
+
+    # An edit that keeps everything the rider relies on intact still saves —
+    # e.g. just adjusting the driver's own share_ok/title has no bearing on
+    # the accepted rider's fit.
+    fine_trip = _me("driver", 37.7560, -122.4290, PARK, seats=3)
+    fine_trip["title"] = "Carpool to the park"
+    fine = client.put(f"/events/{drv_event['id']}", json={"owner": drv["token"], "days": [], "trip": fine_trip})
+    assert fine.status_code == 200
 
     client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
     client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
-    client.delete(f"/events/{rider2_event['id']}", params={"owner": rdr2["token"]})
 
 
 def test_route_between_arbitrary_points_needs_no_saved_event():

@@ -572,15 +572,27 @@ function EventRow({
 function PendingAskCard({
   ask,
   meId,
+  myPhoto = null,
+  myAvatar = null,
   onCancel,
   onChat,
 }: {
   ask: OutgoingRequest;
   meId: string;
+  myPhoto?: string | null;
+  myAvatar?: string | null;
   onCancel: () => void;
   onChat: () => void;
 }) {
   const cp = ask.preview_carpool;
+  const photosById: Record<string, string | undefined> = {
+    ...(myPhoto ? { [meId]: myPhoto } : {}),
+    ...Object.fromEntries(ask.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string])),
+  };
+  const avatarsById: Record<string, string | undefined> = {
+    ...(myAvatar ? { [meId]: myAvatar } : {}),
+    ...Object.fromEntries(ask.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string])),
+  };
   return (
     <View style={styles.pendingCard}>
       <View style={styles.pendingCardHeader}>
@@ -605,6 +617,8 @@ function PendingAskCard({
               meId={meId}
               selectedId={null}
               onSelect={() => {}}
+              photosById={photosById}
+              avatarsById={avatarsById}
               height={160}
             />
           </View>
@@ -631,12 +645,16 @@ function PendingAskCard({
 function IncomingInviteCard({
   invite,
   meId,
+  myPhoto = null,
+  myAvatar = null,
   onAccept,
   onDecline,
   onChat,
 }: {
   invite: OutgoingRequest;
   meId: string;
+  myPhoto?: string | null;
+  myAvatar?: string | null;
   onAccept: () => void;
   onDecline: () => void;
   onChat: () => void;
@@ -645,6 +663,14 @@ function IncomingInviteCard({
   // Same feasibility signal every pending-request view relies on: null means
   // this driver's car no longer has room, not just "no geometry yet."
   const doesntFit = invite.status === 'pending' && cp === null;
+  const photosById: Record<string, string | undefined> = {
+    ...(myPhoto ? { [meId]: myPhoto } : {}),
+    ...Object.fromEntries(invite.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string])),
+  };
+  const avatarsById: Record<string, string | undefined> = {
+    ...(myAvatar ? { [meId]: myAvatar } : {}),
+    ...Object.fromEntries(invite.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string])),
+  };
   return (
     <View style={styles.pendingCard}>
       <View style={styles.pendingCardHeader}>
@@ -669,6 +695,8 @@ function IncomingInviteCard({
               meId={meId}
               selectedId={null}
               onSelect={() => {}}
+              photosById={photosById}
+              avatarsById={avatarsById}
               height={160}
             />
           </View>
@@ -868,6 +896,8 @@ function MultiRiderPreview({
   meId,
   members,
   showRoutePreview = true,
+  photosById,
+  avatarsById,
   onRefresh,
   onDone,
 }: {
@@ -875,6 +905,8 @@ function MultiRiderPreview({
   driverEventId: string;
   meId: string;
   members: PreviewMember[]; // accepted riders + pending requests for this driver event
+  photosById?: Record<string, string | undefined>;
+  avatarsById?: Record<string, string | undefined>;
   // False when EVERY member is already accepted — the confirmed-carpool
   // block elsewhere on this screen already shows that same route/map, so
   // rendering it again here would just be a duplicate. The itinerary (with
@@ -1022,6 +1054,8 @@ function MultiRiderPreview({
                   meId={meId}
                   selectedId={null}
                   onSelect={() => {}}
+                  photosById={photosById}
+                  avatarsById={avatarsById}
                   height={200}
                 />
               </View>
@@ -1298,10 +1332,12 @@ function DriverPicker({
 
           {confirm ? (() => {
             const confirmPhotos: Record<string, string | undefined> = {
+              ...Object.fromEntries(confirm.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string])),
               ...(confirm.contact?.photo_base64 ? { [confirm.driver_event_id]: confirm.contact.photo_base64 } : {}),
               ...(myPhoto ? { [event.trip.id]: myPhoto } : {}),
             };
             const confirmAvatars: Record<string, string | undefined> = {
+              ...Object.fromEntries(confirm.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string])),
               ...(confirm.contact?.avatar_emoji ? { [confirm.driver_event_id]: confirm.contact.avatar_emoji } : {}),
               ...(myAvatar ? { [event.trip.id]: myAvatar } : {}),
             };
@@ -2148,9 +2184,17 @@ function EventDetailBody({
   const showStatusBox = !(isRider && !event.request_status);
   return (
     <>
-      <Pressable onPress={onEdit} style={styles.editEventBtn}>
-        <Text style={styles.editEventBtnText}>✎ Edit this event</Text>
-      </Pressable>
+      {/* Riders can no longer edit at all — an edit that broke an already-
+          accepted rider's fit had no validation on that side, and this app
+          has no way to renegotiate a live carpool from the rider's end
+          anyway. A rider who needs something different cancels and starts
+          fresh; the driver's own edits are now checked against every
+          accepted rider before saving (see PUT /events/{id}). */}
+      {isDriver && (
+        <Pressable onPress={onEdit} style={styles.editEventBtn}>
+          <Text style={styles.editEventBtnText}>✎ Edit this event</Text>
+        </Pressable>
+      )}
       {showStatusBox && (
         <Pressable
           onPress={
@@ -2247,6 +2291,8 @@ function EventDetailBody({
               key={inv.request_id}
               invite={inv}
               meId={event.trip.id}
+              myPhoto={myPhoto}
+              myAvatar={myAvatar}
               onAccept={() => onRespondInvite(inv.request_id, 'accept')}
               onDecline={() => onRespondInvite(inv.request_id, 'decline')}
               onChat={() => inv.counterpart_owner && onChat(inv.counterpart_owner, inv.driver_username ?? 'Driver')}
@@ -2262,6 +2308,8 @@ function EventDetailBody({
               key={o.request_id}
               ask={o}
               meId={event.trip.id}
+              myPhoto={myPhoto}
+              myAvatar={myAvatar}
               onCancel={() => onCancelRequest(o.request_id)}
               onChat={() => o.counterpart_owner && onChat(o.counterpart_owner, o.driver_username ?? 'Driver')}
             />
@@ -2281,6 +2329,15 @@ function EventDetailBody({
               🚗 Driver location updated {timeAgo(event.driver_location.updated_at)} — tap the map to see them move.
             </Text>
           )}
+          <CarMembers
+            carpool={cp}
+            meId={meId}
+            contacts={event.contacts}
+            acceptedRequestIds={event.accepted_request_ids}
+            viewerHome={viewerHome}
+            onFocus={onFocus}
+            onCancelRider={onCancelMember}
+          />
           <Text style={styles.sectionTitle}>Route</Text>
           <View style={styles.previewMap}>
             <CarpoolMap
@@ -2372,6 +2429,8 @@ function EventDetailBody({
               // All-accepted case: the confirmed-carpool block above already
               // shows this exact car's real route/itinerary — don't repeat it.
               showRoutePreview={previewMembers.some((m) => m.status === 'pending')}
+              photosById={photosById}
+              avatarsById={avatarsById}
               onRefresh={onRefresh}
               onDone={onDone}
             />
