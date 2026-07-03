@@ -21,6 +21,7 @@ import {
   EventOut,
   FindMatchResponse,
   Friend,
+  Group,
   InvitePreview,
   InviteRoutePreview,
   MatchResponse,
@@ -178,6 +179,50 @@ export async function removeFriend(owner: string, friendOwner: string): Promise<
     { method: 'DELETE' },
   );
   if (!res.ok) throw new Error(`Removing friend failed (${res.status})`);
+}
+
+// --- groups ------------------------------------------------------------------
+export async function createGroup(owner: string, name: string): Promise<Group> {
+  const res = await fetch(`${BASE_URL}/groups`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner, name }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Creating the group failed (${res.status}): ${detail}`);
+  }
+  return (await res.json()) as Group;
+}
+
+export async function listGroups(owner: string): Promise<Group[]> {
+  const res = await fetch(`${BASE_URL}/groups?owner=${encodeURIComponent(owner)}`);
+  if (!res.ok) throw new Error(`Loading groups failed (${res.status})`);
+  return ((await res.json()) as { groups: Group[] }).groups;
+}
+
+/** Join a group via its invite code — reusable, unlike a friend/event code. */
+export async function redeemGroup(owner: string, code: string): Promise<Group> {
+  const res = await fetch(`${BASE_URL}/groups/redeem`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner, code }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`That code didn't work (${res.status}): ${detail}`);
+  }
+  return (await res.json()) as Group;
+}
+
+/** Leave a group yourself, or (if you're the group's owner) remove someone
+ * else from it. */
+export async function removeGroupMember(owner: string, groupId: string, memberOwner: string): Promise<void> {
+  const res = await fetch(
+    `${BASE_URL}/groups/${encodeURIComponent(groupId)}/members/${encodeURIComponent(memberOwner)}?owner=${encodeURIComponent(owner)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) throw new Error(`That didn't work (${res.status})`);
 }
 
 // --- persistent events -----------------------------------------------------

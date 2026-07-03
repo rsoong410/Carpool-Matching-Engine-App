@@ -221,6 +221,70 @@ def test_unfriend_removes_the_relationship_for_both_sides():
     assert client.delete(f"/friends/{b['token']}", params={"owner": a["token"]}).json()["removed"] is False
 
 
+def test_create_group_and_join_via_code():
+    owner = client.post("/signup", json={"username": f"group-o-{os.getpid()}", "password": "secret"}).json()
+    group = client.post("/groups", json={"owner": owner["token"], "name": "Soccer carpool"}).json()
+    assert group["name"] == "Soccer carpool"
+    assert len(group["invite_code"]) == 6
+    # Creator is auto-added as the owner-role member.
+    assert len(group["members"]) == 1
+    assert group["members"][0]["owner"] == owner["token"]
+    assert group["members"][0]["role"] == "owner"
+
+    member = client.post("/signup", json={"username": f"group-m-{os.getpid()}", "password": "secret"}).json()
+    joined = client.post("/groups/redeem", json={"owner": member["token"], "code": group["invite_code"]}).json()
+    assert joined["id"] == group["id"]
+    usernames = {m["owner"]: m["role"] for m in joined["members"]}
+    assert usernames[member["token"]] == "member"
+
+    # Both members see the group in their own list.
+    assert any(g["id"] == group["id"] for g in client.get("/groups", params={"owner": owner["token"]}).json()["groups"])
+    assert any(g["id"] == group["id"] for g in client.get("/groups", params={"owner": member["token"]}).json()["groups"])
+
+    # A group's code is REUSABLE — a second person can join with the same code.
+    member2 = client.post("/signup", json={"username": f"group-m2-{os.getpid()}", "password": "secret"}).json()
+    joined2 = client.post("/groups/redeem", json={"owner": member2["token"], "code": group["invite_code"]}).json()
+    assert len(joined2["members"]) == 3
+
+    # Unknown code -> 404.
+    assert client.post("/groups/redeem", json={"owner": member2["token"], "code": "ZZZZZZ"}).status_code == 404
+
+
+def test_non_member_cannot_view_group_detail():
+    owner = client.post("/signup", json={"username": f"group-priv-o-{os.getpid()}", "password": "secret"}).json()
+    group = client.post("/groups", json={"owner": owner["token"], "name": "Private group"}).json()
+    stranger = client.post("/signup", json={"username": f"group-priv-s-{os.getpid()}", "password": "secret"}).json()
+    assert client.get(f"/groups/{group['id']}", params={"owner": stranger["token"]}).status_code == 404
+    assert client.get(f"/groups/{group['id']}", params={"owner": owner["token"]}).status_code == 200
+
+
+def test_leaving_a_group_removes_membership_but_owner_can_remove_others():
+    owner = client.post("/signup", json={"username": f"group-leave-o-{os.getpid()}", "password": "secret"}).json()
+    group = client.post("/groups", json={"owner": owner["token"], "name": "Leave test"}).json()
+    member = client.post("/signup", json={"username": f"group-leave-m-{os.getpid()}", "password": "secret"}).json()
+    client.post("/groups/redeem", json={"owner": member["token"], "code": group["invite_code"]})
+
+    # A member can leave themselves.
+    resp = client.delete(f"/groups/{group['id']}/members/{member['token']}", params={"owner": member["token"]})
+    assert resp.json()["removed"] is True
+    assert client.get(f"/groups/{group['id']}", params={"owner": owner["token"]}).json()["members"] == [
+        {"owner": owner["token"], "username": owner["username"], "role": "owner"}
+    ]
+
+    # A random non-owner cannot remove someone else.
+    client.post("/groups/redeem", json={"owner": member["token"], "code": group["invite_code"]})
+    other = client.post("/signup", json={"username": f"group-leave-x-{os.getpid()}", "password": "secret"}).json()
+    client.post("/groups/redeem", json={"owner": other["token"], "code": group["invite_code"]})
+    assert client.delete(
+        f"/groups/{group['id']}/members/{member['token']}", params={"owner": other["token"]}
+    ).status_code == 403
+
+    # But the group's owner CAN remove another member.
+    assert client.delete(
+        f"/groups/{group['id']}/members/{member['token']}", params={"owner": owner["token"]}
+    ).json()["removed"] is True
+
+
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():
     """A hard DELETE of the `users` row would orphan `get_username` lookups for
     any chat thread the chat-persistence cleanup deliberately kept around,

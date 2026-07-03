@@ -1,0 +1,242 @@
+/**
+ * Groups tab — a persistent group of people (e.g. one carpool circle of
+ * families), invited via a REUSABLE code/link (unlike a friend/event
+ * invite, joining a group never consumes its code). Post an event to a
+ * group and every member can see/join it (built in a later phase); this
+ * screen is just the group itself: create, join, view members, leave.
+ */
+
+import { useState } from 'react';
+import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+
+import { Group } from './types';
+
+function GroupDetail({
+  group,
+  meId,
+  onClose,
+  onLeaveOrRemove,
+}: {
+  group: Group;
+  meId: string;
+  onClose: () => void;
+  onLeaveOrRemove: (memberOwner: string) => Promise<void>;
+}) {
+  const [copied, setCopied] = useState(false);
+  const iAmOwner = group.owner === meId;
+  async function share() {
+    try {
+      await Share.share({
+        message: `Join "${group.name}" on Carpool! Open the app, go to Groups, and enter: ${group.invite_code}`,
+      });
+    } catch { /* dismissed */ }
+  }
+  function confirmLeave(memberOwner: string, isMe: boolean) {
+    Alert.alert(
+      isMe ? 'Leave this group?' : `Remove ${memberOwner}?`,
+      isMe ? "You can rejoin later with the group's code." : 'They can rejoin later with the group\'s code.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: isMe ? 'Leave' : 'Remove', style: 'destructive', onPress: () => onLeaveOrRemove(memberOwner) },
+      ],
+    );
+  }
+  return (
+    <Modal visible animationType="slide" onRequestClose={onClose}>
+      <View style={styles.screen}>
+        <View style={styles.handleRow}>
+          <Text style={styles.title} numberOfLines={1}>{group.name}</Text>
+          <Pressable onPress={onClose} hitSlop={10}>
+            <Text style={styles.close}>Close</Text>
+          </Pressable>
+        </View>
+        <View style={styles.mintedBox}>
+          <Text style={styles.mintedLabel}>Invite code</Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
+            <Text style={styles.mintedCode}>{group.invite_code}</Text>
+            <Pressable onPress={() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+              <Text style={styles.linkText}>{copied ? 'Copied ✓' : 'Copy'}</Text>
+            </Pressable>
+            <Pressable onPress={share}>
+              <Text style={styles.linkText}>Share</Text>
+            </Pressable>
+          </View>
+        </View>
+        <Text style={styles.sectionLabel}>{group.members.length} member{group.members.length === 1 ? '' : 's'}</Text>
+        <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+          {group.members.map((m) => {
+            const isMe = m.owner === meId;
+            return (
+              <View key={m.owner} style={styles.row}>
+                <Text style={styles.name} numberOfLines={1}>
+                  {isMe ? 'You' : m.username ?? 'Someone'}{m.role === 'owner' ? ' · owner' : ''}
+                </Text>
+                {(isMe || iAmOwner) && !(iAmOwner && isMe && group.members.length > 1) && (
+                  <Pressable onPress={() => confirmLeave(m.owner, isMe)} hitSlop={8}>
+                    <Text style={styles.remove}>{isMe ? 'Leave' : 'Remove'}</Text>
+                  </Pressable>
+                )}
+              </View>
+            );
+          })}
+        </ScrollView>
+      </View>
+    </Modal>
+  );
+}
+
+export function GroupsTab({
+  groups,
+  loading,
+  meId,
+  onCreate,
+  onRedeem,
+  onLeaveOrRemove,
+}: {
+  groups: Group[];
+  loading: boolean;
+  meId: string;
+  onCreate: (name: string) => Promise<void>;
+  onRedeem: (code: string) => Promise<void>;
+  onLeaveOrRemove: (groupId: string, memberOwner: string) => Promise<void>;
+}) {
+  const [name, setName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [addCode, setAddCode] = useState('');
+  const [redeeming, setRedeeming] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [viewing, setViewing] = useState<Group | null>(null);
+  // Keep the open detail sheet's data live as `groups` refreshes (e.g. after
+  // a member is removed) instead of it freezing on the snapshot from when it
+  // was opened.
+  const liveViewing = viewing ? groups.find((g) => g.id === viewing.id) ?? null : null;
+
+  async function create() {
+    const trimmed = name.trim();
+    if (trimmed.length < 2) return;
+    setCreating(true);
+    setError(null);
+    try {
+      await onCreate(trimmed);
+      setName('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function redeem() {
+    const code = addCode.trim();
+    if (!code) return;
+    setRedeeming(true);
+    setError(null);
+    try {
+      await onRedeem(code);
+      setAddCode('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setRedeeming(false);
+    }
+  }
+
+  return (
+    <View style={styles.screen}>
+      <Text style={styles.title}>Groups</Text>
+
+      <View style={styles.addRow}>
+        <TextInput
+          style={styles.addInput}
+          placeholder="New group name"
+          value={name}
+          onChangeText={setName}
+        />
+        <Pressable onPress={create} disabled={creating || name.trim().length < 2} style={[styles.addBtn, (creating || name.trim().length < 2) && { opacity: 0.5 }]}>
+          <Text style={styles.addBtnText}>{creating ? '…' : 'Create'}</Text>
+        </Pressable>
+      </View>
+
+      <Text style={styles.sectionLabel}>Have a code?</Text>
+      <View style={styles.addRow}>
+        <TextInput
+          style={[styles.addInput, { textTransform: 'uppercase' }]}
+          placeholder="e.g. AB23CD"
+          value={addCode}
+          onChangeText={setAddCode}
+          autoCapitalize="characters"
+          autoCorrect={false}
+          maxLength={6}
+        />
+        <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
+          <Text style={styles.addBtnText}>{redeeming ? '…' : 'Join'}</Text>
+        </Pressable>
+      </View>
+      {error && <Text style={styles.error}>{error}</Text>}
+
+      <Text style={styles.sectionLabel}>{groups.length > 0 ? `${groups.length} group${groups.length === 1 ? '' : 's'}` : 'Your groups'}</Text>
+      {loading ? (
+        <ActivityIndicator style={{ marginTop: 20 }} />
+      ) : (
+        <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+          {groups.length === 0 ? (
+            <Text style={styles.empty}>No groups yet — create one or join with a code above.</Text>
+          ) : (
+            groups.map((g) => (
+              <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.row}>
+                <Text style={styles.name} numberOfLines={1}>{g.name}</Text>
+                <Text style={styles.memberCount}>{g.members.length} member{g.members.length === 1 ? '' : 's'} ›</Text>
+              </Pressable>
+            ))
+          )}
+        </ScrollView>
+      )}
+
+      {liveViewing && (
+        <GroupDetail
+          group={liveViewing}
+          meId={meId}
+          onClose={() => setViewing(null)}
+          onLeaveOrRemove={async (memberOwner) => {
+            await onLeaveOrRemove(liveViewing.id, memberOwner);
+            if (memberOwner === meId) setViewing(null);
+          }}
+        />
+      )}
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  screen: { flex: 1, backgroundColor: '#fff', paddingHorizontal: 16, paddingTop: 16 },
+  title: { fontSize: 22, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 12 },
+  handleRow: {
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    paddingHorizontal: 16, paddingTop: 56, paddingBottom: 8,
+  },
+  close: { fontSize: 15, color: '#3B6FF0', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  mintedBox: { marginHorizontal: 16, backgroundColor: '#eef2ff', borderRadius: 10, padding: 12 },
+  mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  linkText: { fontSize: 14, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  sectionLabel: {
+    fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
+    textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 20, marginBottom: 8,
+  },
+  addRow: { flexDirection: 'row', gap: 8 },
+  addInput: {
+    flex: 1, borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
+    paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
+  },
+  addBtn: { backgroundColor: '#0f172a', borderRadius: 10, paddingHorizontal: 18, justifyContent: 'center' },
+  addBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  error: { color: '#dc2626', fontSize: 13, marginTop: 8 },
+  empty: { textAlign: 'center', color: '#94a3b8', marginTop: 24, fontSize: 14 },
+  row: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 12,
+    borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
+  },
+  name: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a', flex: 1 },
+  memberCount: { fontSize: 13, color: '#94a3b8' },
+  remove: { fontSize: 13, color: '#dc2626', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+});

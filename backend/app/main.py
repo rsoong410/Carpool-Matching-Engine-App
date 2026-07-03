@@ -483,6 +483,95 @@ def remove_friend(friend_owner: str, owner: str) -> dict[str, bool]:
     return {"removed": db.remove_friendship(owner, friend_owner)}
 
 
+# --- Groups --------------------------------------------------------------
+# A persistent group of people, invited via a REUSABLE code/link (unlike a
+# friend/event invite, joining a group does not consume its code — many
+# people join the same group over time). Posting an event to a group and
+# letting every member see/join it is built in phase 3 (group_events); this
+# is just the group itself: create, join, list members, leave.
+
+class GroupMemberOut(BaseModel):
+    owner: str
+    username: str | None = None
+    role: str  # 'owner' | 'member' — group-admin status, not a carpool role
+
+
+class GroupOut(BaseModel):
+    id: str
+    name: str
+    owner: str  # the creator's owner id
+    invite_code: str
+    members: list[GroupMemberOut] = []
+
+
+class GroupsResponse(BaseModel):
+    groups: list[GroupOut]
+
+
+def _group_out(row) -> GroupOut:
+    members = [
+        GroupMemberOut(owner=m["owner"], username=db.get_username(m["owner"]), role=m["role"])
+        for m in db.group_members(row["id"])
+    ]
+    return GroupOut(id=row["id"], name=row["name"], owner=row["owner"], invite_code=row["invite_code"], members=members)
+
+
+class CreateGroupBody(BaseModel):
+    owner: str
+    name: str
+
+
+@app.post("/groups", response_model=GroupOut)
+def create_group(body: CreateGroupBody) -> GroupOut:
+    name = body.name.strip()
+    if len(name) < 2:
+        raise HTTPException(422, "group name must be 2+ characters")
+    group_id = uuid4().hex
+    db.create_group(body.owner, group_id, name)
+    return _group_out(db.get_group(group_id))
+
+
+@app.get("/groups", response_model=GroupsResponse)
+def list_groups(owner: str) -> GroupsResponse:
+    return GroupsResponse(groups=[_group_out(g) for g in db.list_groups_for_owner(owner)])
+
+
+@app.get("/groups/{group_id}", response_model=GroupOut)
+def get_group(group_id: str, owner: str) -> GroupOut:
+    row = db.get_group(group_id)
+    if row is None or not db.is_group_member(group_id, owner):
+        raise HTTPException(404, "no such group for this owner")
+    return _group_out(row)
+
+
+class RedeemGroupBody(BaseModel):
+    owner: str
+    code: str
+
+
+@app.post("/groups/redeem", response_model=GroupOut)
+def redeem_group(body: RedeemGroupBody) -> GroupOut:
+    """Join a group via its invite code — reusable, unlike a friend/event
+    code, so this never consumes it (see db.add_group_member)."""
+    row = db.get_group_by_invite_code(body.code.strip().upper())
+    if row is None:
+        raise HTTPException(404, "invalid invite code")
+    db.add_group_member(row["id"], body.owner)
+    return _group_out(row)
+
+
+@app.delete("/groups/{group_id}/members/{member_owner}")
+def remove_group_member(group_id: str, member_owner: str, owner: str) -> dict[str, bool]:
+    """Leave a group (member_owner == owner) or, if you're calling this on
+    someone else, only the group's owner may remove another member."""
+    row = db.get_group(group_id)
+    if row is None:
+        raise HTTPException(404, "no such group")
+    if member_owner != owner and row["owner"] != owner:
+        raise HTTPException(403, "only the group owner can remove another member")
+    return {"removed": db.remove_group_member(group_id, member_owner)}
+
+
 @app.get("/geocode", response_model=GeocodeResponse)
 def geocode(q: str, limit: int = 5) -> GeocodeResponse:
     """Turn an address string into candidate coordinates for the trip form.

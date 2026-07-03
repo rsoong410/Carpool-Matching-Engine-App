@@ -283,6 +283,29 @@ def init_db() -> None:
                    created_at TEXT NOT NULL
                )"""
         )
+        # A persistent group of people (e.g. one carpool circle of families) —
+        # unlike a friend invite, a group's code stays valid and reusable so
+        # many people can join the SAME group over time (redeeming it does
+        # NOT consume it, unlike friend_invites/events which mint a fresh code
+        # per share). `role` here is group-admin status, not a carpool role.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS groups (
+                   id          TEXT PRIMARY KEY,
+                   name        TEXT NOT NULL,
+                   owner       TEXT NOT NULL,
+                   invite_code TEXT NOT NULL,
+                   created_at  TEXT NOT NULL
+               )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS group_members (
+                   group_id   TEXT NOT NULL,
+                   owner      TEXT NOT NULL,
+                   joined_at  TEXT NOT NULL,
+                   role       TEXT NOT NULL DEFAULT 'member',
+                   PRIMARY KEY (group_id, owner)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1548,6 +1571,114 @@ def remove_friendship(a: str, b: str) -> bool:
     try:
         pa, pb = _friend_pair(a, b)
         cur = conn.execute("DELETE FROM friendships WHERE owner_a = ? AND owner_b = ?", (pa, pb))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# --- Groups ------------------------------------------------------------------
+# A persistent group of people, invited via a reusable code/link (unlike a
+# friend/event invite, a group's code is NOT consumed on redeem — many people
+# join the same group over time by entering the same code). Post an event to
+# a group and every member sees it; group membership is also the identity a
+# group event participation check runs against (see group_events, phase 3).
+
+def create_group(owner: str, group_id: str, name: str) -> str:
+    """Create a group, auto-adding its creator as the first (admin) member.
+    Returns the group's invite code."""
+    conn = _connect()
+    try:
+        code = _new_invite_code(conn, table="groups", column="invite_code")
+        now = datetime.now().isoformat()
+        conn.execute(
+            "INSERT INTO groups (id, name, owner, invite_code, created_at) VALUES (?,?,?,?,?)",
+            (group_id, name, owner, code, now),
+        )
+        conn.execute(
+            "INSERT INTO group_members (group_id, owner, joined_at, role) VALUES (?,?,?,?)",
+            (group_id, owner, now, "owner"),
+        )
+        conn.commit()
+        return code
+    finally:
+        conn.close()
+
+
+def get_group(group_id: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM groups WHERE id = ?", (group_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def get_group_by_invite_code(code: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM groups WHERE invite_code = ?", (code,)).fetchone()
+    finally:
+        conn.close()
+
+
+def list_groups_for_owner(owner: str) -> list[sqlite3.Row]:
+    """Every group `owner` is a member of, most recently joined first."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            """SELECT g.* FROM groups g
+               JOIN group_members m ON m.group_id = g.id
+               WHERE m.owner = ? ORDER BY m.joined_at DESC""",
+            (owner,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def is_group_member(group_id: str, owner: str) -> bool:
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM group_members WHERE group_id = ? AND owner = ?", (group_id, owner)
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def add_group_member(group_id: str, owner: str) -> bool:
+    """Join a group (idempotent — joining twice is a no-op, not an error).
+    Returns False if the group doesn't exist."""
+    conn = _connect()
+    try:
+        if conn.execute("SELECT 1 FROM groups WHERE id = ?", (group_id,)).fetchone() is None:
+            return False
+        conn.execute(
+            "INSERT OR IGNORE INTO group_members (group_id, owner, joined_at, role) VALUES (?,?,?,?)",
+            (group_id, owner, datetime.now().isoformat(), "member"),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def group_members(group_id: str) -> list[sqlite3.Row]:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM group_members WHERE group_id = ? ORDER BY joined_at", (group_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def remove_group_member(group_id: str, owner: str) -> bool:
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "DELETE FROM group_members WHERE group_id = ? AND owner = ?", (group_id, owner)
+        )
         conn.commit()
         return cur.rowcount > 0
     finally:

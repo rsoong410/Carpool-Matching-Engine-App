@@ -48,6 +48,7 @@ import {
   getChats,
   getDoneConfirmations,
   getEditNotices,
+  createGroup,
   getMultiPreview,
   getProfile,
   getPreviewRoute,
@@ -57,12 +58,15 @@ import {
   inviteFriend,
   listEvents,
   listFriends,
+  listGroups,
   postLocation,
   previewInvite,
   rateDriver,
   redeemFriend,
+  redeemGroup,
   redeemInvite,
   removeFriend,
+  removeGroupMember,
   markEventCompleted,
   reorderPickups,
   respondRequest,
@@ -76,6 +80,7 @@ import { ChatListModal } from './src/ChatListModal';
 import { ChatModal } from './src/ChatModal';
 import { isConfirmedEvent, scheduleLines } from './src/eventStatus';
 import { FriendsTab } from './src/FriendsTab';
+import { GroupsTab } from './src/GroupsTab';
 import { LoginScreen } from './src/LoginScreen';
 import { PeopleContext, PeopleLooks } from './src/people';
 import { ProfileScreen } from './src/ProfileScreen';
@@ -103,6 +108,7 @@ import {
   EditNotice,
   EventOut,
   Friend,
+  Group,
   InvitePreview,
   MultiPreview,
   OutgoingRequest,
@@ -2682,6 +2688,8 @@ export default function App() {
   const [activeTab, setActiveTab] = useState<'events' | 'calendar' | 'friends' | 'groups'>('events');
   const [friends, setFriends] = useState<Friend[]>([]);
   const [friendsLoading, setFriendsLoading] = useState(false);
+  const [groups, setGroups] = useState<Group[]>([]);
+  const [groupsLoading, setGroupsLoading] = useState(false);
 
   // The people picker — a rider choosing a driver, or a driver inviting a rider.
   const [picking, setPicking] = useState<EventOut | null>(null);
@@ -2967,6 +2975,36 @@ export default function App() {
     await loadFriends(ownerId);
   }
 
+  // Groups: same load-at-login + refresh-on-action pattern as Friends above.
+  async function loadGroups(owner: string) {
+    setGroupsLoading(true);
+    try {
+      setGroups(await listGroups(owner));
+    } catch {
+      /* offline — keep showing whatever we already had */
+    } finally {
+      setGroupsLoading(false);
+    }
+  }
+  useEffect(() => {
+    if (token) loadGroups(token);
+  }, [token]);
+  async function doCreateGroup(name: string): Promise<void> {
+    if (!ownerId) throw new Error('Still starting up — try again in a moment');
+    await createGroup(ownerId, name);
+    await loadGroups(ownerId);
+  }
+  async function doRedeemGroup(code: string): Promise<void> {
+    if (!ownerId) return;
+    await redeemGroup(ownerId, code);
+    await loadGroups(ownerId);
+  }
+  async function doLeaveOrRemoveGroupMember(groupId: string, memberOwner: string): Promise<void> {
+    if (!ownerId) return;
+    await removeGroupMember(ownerId, groupId, memberOwner);
+    await loadGroups(ownerId);
+  }
+
   // A phone number is the one REQUIRED field — carpool partners need a way to
   // reach you. `null` while we haven't loaded the profile yet (don't block).
   const profileComplete = profile ? !!profile.phone?.trim() : null;
@@ -3020,6 +3058,7 @@ export default function App() {
     setFormVisible(false);
     setPlacing(false);
     setFriends([]);
+    setGroups([]);
   }
 
   /** Permanently delete the account (already confirmed in ProfileScreen),
@@ -3704,6 +3743,15 @@ export default function App() {
           onRedeem={doRedeemFriend}
           onRemove={doRemoveFriend}
         />
+      ) : activeTab === 'groups' ? (
+        <GroupsTab
+          groups={groups}
+          loading={groupsLoading}
+          meId={ownerId ?? ''}
+          onCreate={doCreateGroup}
+          onRedeem={doRedeemGroup}
+          onLeaveOrRemove={doLeaveOrRemoveGroupMember}
+        />
       ) : (
       <>
       <View style={styles.header}>
@@ -3980,6 +4028,14 @@ export default function App() {
         >
           <Text style={[styles.bottomTabIcon, activeTab === 'friends' && styles.bottomTabIconActive]}>🤝</Text>
           <Text style={[styles.bottomTabLabel, activeTab === 'friends' && styles.bottomTabLabelActive]}>Friends</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setActiveTab('groups')}
+          style={styles.bottomTabBtn}
+          hitSlop={4}
+        >
+          <Text style={[styles.bottomTabIcon, activeTab === 'groups' && styles.bottomTabIconActive]}>👪</Text>
+          <Text style={[styles.bottomTabLabel, activeTab === 'groups' && styles.bottomTabLabelActive]}>Groups</Text>
         </Pressable>
       </View>
 

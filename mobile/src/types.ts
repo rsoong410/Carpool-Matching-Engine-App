@@ -331,3 +331,22 @@ export interface Friend {
   owner: string;
   username: string | null;
 }
+
+/** One member of a Group. `role` is group-admin status ('owner'/'member'),
+ * not a carpool role. */
+export interface GroupMember {
+  owner: string;
+  username: string | null;
+  role: 'owner' | 'member';
+}
+
+/** A persistent group of people (e.g. one carpool circle of families),
+ * invited via a REUSABLE code/link — unlike a friend/event invite, joining
+ * a group never consumes its code. */
+export interface Group {
+  id: string;
+  name: string;
+  owner: string; // the creator's owner id
+  invite_code: string;
+  members: GroupMember[];
+}
