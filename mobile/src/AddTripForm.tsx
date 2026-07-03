@@ -270,37 +270,6 @@ export function editInitFromEvent(event: EventOut): EditInit {
   };
 }
 
-/** Pre-fills a brand-new event from someone else's "different day" candidate
- * (see `CandidatesResponse.different_day`) — same destination/times as
- * THEIR trip, role fixed to whatever role I'm creating (the opposite of
- * theirs), days=[] (one-time, since this is for ONE specific occasion, not
- * a permanent change to my own recurrence), dated to the next time one of
- * their actual days comes around. Unlike `EditInit`, this isn't editing an
- * existing event — it's just a starting point for a normal new one, fully
- * editable (including the date), submitted the normal way. */
-export type NewEventTemplate = Omit<EditInit, 'eventId'>;
-
-export function templateForDifferentDay(theirTrip: Trip, theirDays: number[], myRole: Role): NewEventTemplate {
-  const pe = isoToTimeParts(theirTrip.pickup.earliest);
-  const pl = isoToTimeParts(theirTrip.pickup.latest);
-  const ae = isoToTimeParts(theirTrip.arrival.earliest);
-  const al = isoToTimeParts(theirTrip.arrival.latest);
-  const d = nextOccurrence(theirDays);
-  return {
-    role: myRole,
-    // Deliberately not carried over — it's THEIR chosen label for THEIR
-    // event, not necessarily meaningful once this becomes your own.
-    title: null,
-    destination: theirTrip.destination,
-    dateStr: usStr({ y: d.getFullYear(), mo: d.getMonth() + 1, d: d.getDate() }),
-    days: [],
-    pickupE: pe.hhmm, pickupEAP: pe.ap, pickupL: pl.hhmm, pickupLAP: pl.ap,
-    arriveE: ae.hhmm, arriveEAP: ae.ap, arriveL: al.hhmm, arriveLAP: al.ap,
-    seats: 1,
-    shareOk: true,
-    isPrivate: false,
-  };
-}
 
 const MONTH_NAMES = [
   'January', 'February', 'March', 'April', 'May', 'June',
@@ -472,7 +441,6 @@ export function AddTripForm({
   savedHomeLabel = null,
   prefill = null,
   editing = null,
-  template = null,
   riderReady = true,
   driverReady = true,
   onTogglePlacing,
@@ -507,11 +475,6 @@ export function AddTripForm({
   // Set when this form exists to EDIT one of the account's own existing
   // events — every field stays editable except role (see `EditInit`).
   editing?: EditInit | null;
-  // Set when this form exists to create a brand-new event STARTING FROM a
-  // "different day" candidate's trip — role fixed (same idea as editing),
-  // everything else just a prefilled, fully-editable starting point (see
-  // `templateForDifferentDay`). Submits as a normal new event, not an update.
-  template?: NewEventTemplate | null;
   // Whether the account's profile has what each role needs — picking a role
   // that isn't ready is blocked with a message instead of silently letting
   // through an event nobody can reach you about (rider) or trust to drive
@@ -530,30 +493,29 @@ export function AddTripForm({
   // Redeeming an invite code forces rider (the only role that makes sense
   // there); editing an existing event keeps its current role (changing it is
   // a different operation, not an edit, since requests may already be
-  // linked to it); a "different day" template already picked the role that
-  // complements the candidate it was built from.
-  const [role, setRole] = useState<Role | null>(locked ? 'rider' : editing?.role ?? template?.role ?? null);
+  // linked to it).
+  const [role, setRole] = useState<Role | null>(locked ? 'rider' : editing?.role ?? null);
   // Optional user-chosen label — purely cosmetic (the matcher never reads
   // it), shown everywhere an event's destination used to be the only thing
   // identifying it: this event's own row, the Calendar, Confirm/invite-
   // preview screens. Not offered while redeeming a code (`locked`) — the
   // destination and everything else there comes from the driver's trip, not
   // this rider's own choice.
-  const [title, setTitle] = useState(editing?.title ?? template?.title ?? '');
-  const [seats, setSeats] = useState(editing?.seats ?? template?.seats ?? 1);
-  const [shareOk, setShareOk] = useState(editing?.shareOk ?? template?.shareOk ?? true); // rider: OK to share the car
-  const [isPrivate, setIsPrivate] = useState(prefill?.isPrivate ?? editing?.isPrivate ?? template?.isPrivate ?? false); // hide from candidate matching
-  const [dest, setDest] = useState<Location | null>(prefill?.destination ?? editing?.destination ?? template?.destination ?? null);
-  const [dateStr, setDateStr] = useState(prefill?.dateStr ?? editing?.dateStr ?? template?.dateStr ?? todayDateUS()); // the event's actual calendar date
+  const [title, setTitle] = useState(editing?.title ?? '');
+  const [seats, setSeats] = useState(editing?.seats ?? 1);
+  const [shareOk, setShareOk] = useState(editing?.shareOk ?? true); // rider: OK to share the car
+  const [isPrivate, setIsPrivate] = useState(prefill?.isPrivate ?? editing?.isPrivate ?? false); // hide from candidate matching
+  const [dest, setDest] = useState<Location | null>(prefill?.destination ?? editing?.destination ?? null);
+  const [dateStr, setDateStr] = useState(prefill?.dateStr ?? editing?.dateStr ?? todayDateUS()); // the event's actual calendar date
   const [showCalendar, setShowCalendar] = useState(false);
-  const [days, setDays] = useState<number[]>(prefill?.days ?? editing?.days ?? template?.days ?? []); // [] = One-time (default)
+  const [days, setDays] = useState<number[]>(prefill?.days ?? editing?.days ?? []); // [] = One-time (default)
   // Times are 12-hour text, each end with its OWN AM/PM (so a window can cross
-  // noon). With no prefill/editing/template, default "leave home from" to
-  // right now (rounded up to the next 15 minutes); the other three follow a
-  // fixed +30/+30/+30 chain off that (see `applyPickupEDefaults`) so the
-  // whole window starts sane instead of an arbitrary fixed time the user
-  // always has to retype.
-  const [defaultMins] = useState(() => (prefill || editing || template ? null : nowRoundedUpQuarterMins()));
+  // noon). With no prefill/editing, default "leave home from" to right now
+  // (rounded up to the next 15 minutes); the other three follow a fixed
+  // +30/+30/+30 chain off that (see `applyPickupEDefaults`) so the whole
+  // window starts sane instead of an arbitrary fixed time the user always
+  // has to retype.
+  const [defaultMins] = useState(() => (prefill || editing ? null : nowRoundedUpQuarterMins()));
   const defaults = (() => {
     const base = defaultMins ?? 0;
     return {
@@ -561,14 +523,14 @@ export function AddTripForm({
       arriveE: partsFromMins(base + 30), arriveL: partsFromMins(base + 60),
     };
   })();
-  const [pickupE, setPickupE] = useState(prefill?.pickupE ?? editing?.pickupE ?? template?.pickupE ?? defaults.pickupE.hhmm);
-  const [pickupEAP, setPickupEAP] = useState<Meridiem>(prefill?.pickupEAP ?? editing?.pickupEAP ?? template?.pickupEAP ?? defaults.pickupE.ap);
-  const [pickupL, setPickupL] = useState(prefill?.pickupL ?? editing?.pickupL ?? template?.pickupL ?? defaults.pickupL.hhmm);
-  const [pickupLAP, setPickupLAP] = useState<Meridiem>(prefill?.pickupLAP ?? editing?.pickupLAP ?? template?.pickupLAP ?? defaults.pickupL.ap);
-  const [arriveE, setArriveE] = useState(prefill?.arriveE ?? editing?.arriveE ?? template?.arriveE ?? defaults.arriveE.hhmm);
-  const [arriveEAP, setArriveEAP] = useState<Meridiem>(prefill?.arriveEAP ?? editing?.arriveEAP ?? template?.arriveEAP ?? defaults.arriveE.ap);
-  const [arriveL, setArriveL] = useState(prefill?.arriveL ?? editing?.arriveL ?? template?.arriveL ?? defaults.arriveL.hhmm);
-  const [arriveLAP, setArriveLAP] = useState<Meridiem>(prefill?.arriveLAP ?? editing?.arriveLAP ?? template?.arriveLAP ?? defaults.arriveL.ap);
+  const [pickupE, setPickupE] = useState(prefill?.pickupE ?? editing?.pickupE ?? defaults.pickupE.hhmm);
+  const [pickupEAP, setPickupEAP] = useState<Meridiem>(prefill?.pickupEAP ?? editing?.pickupEAP ?? defaults.pickupE.ap);
+  const [pickupL, setPickupL] = useState(prefill?.pickupL ?? editing?.pickupL ?? defaults.pickupL.hhmm);
+  const [pickupLAP, setPickupLAP] = useState<Meridiem>(prefill?.pickupLAP ?? editing?.pickupLAP ?? defaults.pickupL.ap);
+  const [arriveE, setArriveE] = useState(prefill?.arriveE ?? editing?.arriveE ?? defaults.arriveE.hhmm);
+  const [arriveEAP, setArriveEAP] = useState<Meridiem>(prefill?.arriveEAP ?? editing?.arriveEAP ?? defaults.arriveE.ap);
+  const [arriveL, setArriveL] = useState(prefill?.arriveL ?? editing?.arriveL ?? defaults.arriveL.hhmm);
+  const [arriveLAP, setArriveLAP] = useState<Meridiem>(prefill?.arriveLAP ?? editing?.arriveLAP ?? defaults.arriveL.ap);
 
   const [homeQuery, setHomeQuery] = useState('');
   // Start from the account's saved home label so a prefilled home reads clearly.
@@ -1124,18 +1086,6 @@ export function AddTripForm({
           <View style={styles.lockedSummary}>
             <Text style={styles.lockedSummaryTitle}>
               {role === 'driver' ? ICON_DRIVER : ICON_RIDER} Editing your {role} event
-            </Text>
-          </View>
-        ) : template ? (
-          /* Starting a new event from a "different day" candidate: role
-             fixed (it already complements theirs), everything else below is
-             fully editable, same as creating a normal new event. */
-          <View style={styles.lockedSummary}>
-            <Text style={styles.lockedSummaryTitle}>
-              {role === 'driver' ? ICON_DRIVER : ICON_RIDER} New one-time {role} event
-            </Text>
-            <Text style={styles.lockedSummaryLine}>
-              Prefilled to match a candidate available on a different day — edit anything below.
             </Text>
           </View>
         ) : (

@@ -240,20 +240,13 @@ export interface Profile {
   auto_accept_invites: boolean;
 }
 
-/** A driver a rider could ask, with the cost of riding along.
- *
- * A "different day" entry (see `CandidatesResponse.different_day`) is
- * someone heading the same destination whose time-of-day would work but who
- * doesn't share any of my repeat days — `their_days`/`their_trip` are set
- * instead of `added_minutes`/`preview_carpool`. */
+/** A driver a rider could ask, with the cost of riding along. */
 export interface CandidateDriver {
   driver_event_id: string;
   driver_username: string | null;
   added_minutes: number | null;
   preview_carpool: Carpool | null;
   contact: ContactOut | null;
-  their_days: number[] | null;
-  their_trip: Trip | null;
 }
 
 /** The combined route for several of a driver's riders, in a chosen pickup order. */

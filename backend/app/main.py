@@ -1028,6 +1028,39 @@ def update_event(event_id: str, req: UpdateEventRequest) -> EventOut:
     role = "driver" if ev[2].role == Role.DRIVER else "rider"
     family = db.get_username(req.owner) or req.trip.family
     trip = req.trip.model_copy(update={"id": event_id, "family": family})
+
+    # Re-validate seat capacity against anyone already ACCEPTED before
+    # persisting the edit. Previously this wasn't checked at all: a driver
+    # could shrink their own seat count below what accepted riders already
+    # occupy, or a rider could grow their own party past what's actually
+    # left in the car, and nothing caught it — the car silently became
+    # overbooked with no error on either side.
+    if role == "driver":
+        accepted_riders = _riders_from_requests(db.requests_by_driver_event(event_id, "accepted"))
+        used = sum(r.seats for r in accepted_riders)
+        if used > trip.seats:
+            raise HTTPException(
+                409,
+                f"already-accepted riders need {used} seat{'s' if used != 1 else ''} — "
+                f"can't reduce to {trip.seats}",
+            )
+    else:
+        accepted_row = db.request_for_rider_event(event_id)
+        if accepted_row is not None and accepted_row["status"] == "accepted":
+            driver_ev = db.get_event(accepted_row["driver_event_id"])
+            if driver_ev is not None:
+                other_riders = _riders_from_requests([
+                    r for r in db.requests_by_driver_event(accepted_row["driver_event_id"], "accepted")
+                    if r["rider_event_id"] != event_id
+                ])
+                used = sum(r.seats for r in other_riders) + trip.seats
+                if used > driver_ev[2].seats:
+                    raise HTTPException(
+                        409,
+                        f"the driver only has {driver_ev[2].seats} seat{'s' if driver_ev[2].seats != 1 else ''} — "
+                        f"this party of {trip.seats} would need {used} total in the car",
+                    )
+
     if not db.update_event(req.owner, event_id, req.days, trip, req.is_private):
         raise HTTPException(404, "no such event for this owner")
     db.mark_requests_edited_for_event(event_id, role)
@@ -1156,28 +1189,17 @@ def dismiss_edit_notice(request_id: str, body: DismissEditNoticeRequest) -> dict
 
 # --- candidate drivers (rider picks who to ask) ----------------------------
 class CandidateDriver(BaseModel):
-    """A driver a rider could ask, with the cost of riding along.
-
-    A "different day" entry (see `_day_mismatched_candidates`) is someone
-    heading the same destination whose TIME OF DAY would work but who
-    doesn't share any of my repeat days — `their_days`/`their_trip` are set
-    instead of `added_minutes`/`preview_carpool`, so the client can offer
-    "set up a one-time ride" on one of their actual days rather than this
-    being a normal bookable candidate.
-    """
+    """A driver a rider could ask, with the cost of riding along."""
 
     driver_event_id: str
     driver_username: str | None = None
     added_minutes: float | None = None       # detour this rider adds to that car
     preview_carpool: Carpool | None = None   # the route if this driver took them
     contact: ContactOut | None = None        # the driver's contact card
-    their_days: list[int] | None = None       # "different day" only: their actual repeat days
-    their_trip: Trip | None = None            # "different day" only: their trip, to prefill a one-time event from
 
 
 class CandidatesResponse(BaseModel):
     candidates: list[CandidateDriver]
-    different_day: list[CandidateDriver] = []
 
 
 @app.get("/events/{event_id}/candidates", response_model=CandidatesResponse)
@@ -1197,7 +1219,6 @@ def event_candidates(event_id: str, owner: str) -> CandidatesResponse:
     me = _named(owner, ev[2])
 
     out: list[CandidateDriver] = []
-    different_day: list[CandidateDriver] = []
     for d_id, d_owner, d_days, d_trip in db.events_excluding_owner_with_days(owner):
         if d_trip.role != Role.DRIVER:
             continue
@@ -1208,19 +1229,8 @@ def event_candidates(event_id: str, owner: str) -> CandidatesResponse:
         driver_trip = _named(d_owner, d_trip)
         # Recurrence-aware: a driver who never drives a day this rider
         # actually travels (e.g. weekday-only rider, weekend-only driver)
-        # can't be a normal candidate — but if the TIME OF DAY would
-        # otherwise work, still surface them separately so the rider can set
-        # up a one-time ride on one of the driver's actual days instead of
-        # never seeing them at all.
+        # can't be a candidate at all.
         if not days_overlap(my_days, me, d_days, d_trip):
-            retimed_driver = db.retime_to_anchor(driver_trip)
-            retimed_me = db.retime_to_anchor(me)
-            preview = _confirmed_carpool(retimed_driver, [retimed_me], with_geometry=False)
-            if preview is not None and any(r.id == retimed_me.id for r in preview.riders):
-                different_day.append(CandidateDriver(
-                    driver_event_id=d_id, driver_username=db.get_username(d_owner),
-                    their_days=d_days, their_trip=driver_trip, contact=_contact_for_trip(d_id),
-                ))
             continue
         current = _riders_from_requests(db.requests_by_driver_event(d_id, "accepted"))
         if not _compatible_addition(driver_trip, current, me):
@@ -1242,7 +1252,7 @@ def event_candidates(event_id: str, owner: str) -> CandidatesResponse:
             )
         )
     out.sort(key=lambda c: (c.added_minutes if c.added_minutes is not None else 1e9))
-    return CandidatesResponse(candidates=out, different_day=different_day)
+    return CandidatesResponse(candidates=out)
 
 
 class SendRequestBody(BaseModel):
@@ -1567,7 +1577,6 @@ def event_rider_candidates(event_id: str, owner: str) -> CandidatesResponse:
     cur_detour = cur_cp.total_detour_minutes if cur_cp and cur_cp.total_detour_minutes else 0.0
 
     out: list[CandidateDriver] = []
-    different_day: list[CandidateDriver] = []
     for r_id, r_owner, r_days, r_trip in db.events_excluding_owner_with_days(owner):
         if r_trip.role != Role.RIDER:
             continue
@@ -1577,19 +1586,8 @@ def event_rider_candidates(event_id: str, owner: str) -> CandidatesResponse:
             continue
         rider = _named(r_owner, r_trip)
         # Recurrence-aware: a rider who never travels a day this driver
-        # actually drives can't be a normal candidate — but if the TIME OF
-        # DAY would otherwise work, still surface them separately so the
-        # driver can set up a one-time ride on one of the rider's actual
-        # days instead of never seeing them at all.
+        # actually drives can't be a candidate at all.
         if not days_overlap(my_days, driver_trip, r_days, r_trip):
-            retimed_driver = db.retime_to_anchor(driver_trip)
-            retimed_rider = db.retime_to_anchor(rider)
-            preview = _confirmed_carpool(retimed_driver, [retimed_rider], with_geometry=False)
-            if preview is not None and any(rr.id == retimed_rider.id for rr in preview.riders):
-                different_day.append(CandidateDriver(
-                    driver_event_id=r_id, driver_username=db.get_username(r_owner),
-                    their_days=r_days, their_trip=rider, contact=_contact_for_trip(r_id),
-                ))
             continue
         if not _compatible_addition(driver_trip, current, rider):
             continue
@@ -1606,7 +1604,7 @@ def event_rider_candidates(event_id: str, owner: str) -> CandidatesResponse:
             )
         )
     out.sort(key=lambda c: (c.added_minutes if c.added_minutes is not None else 1e9))
-    return CandidatesResponse(candidates=out, different_day=different_day)
+    return CandidatesResponse(candidates=out)
 
 
 class MultiPreviewResponse(BaseModel):

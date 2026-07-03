@@ -34,9 +34,7 @@ import {
   View,
 } from 'react-native';
 
-import {
-  AddTripForm, editInitFromEvent, EventPrefill, NewEventTemplate, prefillFromDriverTrip, templateForDifferentDay,
-} from './src/AddTripForm';
+import { AddTripForm, editInitFromEvent, EventPrefill, prefillFromDriverTrip } from './src/AddTripForm';
 import {
   cancelRequest,
   createEvent,
@@ -1225,13 +1223,11 @@ function DriverPicker({
   owner,
   mode,
   candidates,
-  differentDay = [],
   loading,
   sendingTo,
   message,
   onMessage,
   onSend,
-  onCreateOneTime,
   onClose,
   viewerHome = null,
   myPhoto = null,
@@ -1241,15 +1237,11 @@ function DriverPicker({
   owner: string | null;
   mode: 'choose' | 'invite';
   candidates: CandidateDriver[];
-  // Same destination, time-of-day compatible, but no shared repeat day —
-  // not directly bookable here, just a prompt to set up a one-time event.
-  differentDay?: CandidateDriver[];
   loading: boolean;
   sendingTo: string | null;
   message: string;
   onMessage: (s: string) => void;
   onSend: (targetEventId: string) => void;
-  onCreateOneTime?: (candidate: CandidateDriver) => void;
   onClose: () => void;
   viewerHome?: { lat: number; lng: number; label?: string } | null;
   myPhoto?: string | null;
@@ -1322,25 +1314,12 @@ function DriverPicker({
             return (
             <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
               {/* Same compact-card language as Confirm/invite-preview
-                  screens, with the avatar folded INTO the card instead of
-                  floating alone above it. */}
+                  screens — plain name, no avatar/role icon clutter here
+                  (the map below already shows who's who). */}
               <View style={styles.tripSummaryCard}>
-                <Pressable
-                  onPress={() => setViewing(confirm)}
-                  style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}
-                >
-                  {confirm.contact?.photo_base64 ? (
-                    <Image
-                      source={{ uri: `data:image/jpeg;base64,${confirm.contact.photo_base64}` }}
-                      style={styles.tripSummaryAvatar}
-                    />
-                  ) : confirm.contact?.avatar_emoji ? (
-                    <View style={[styles.tripSummaryAvatar, styles.memberAvatarEmojiWrap]}>
-                      <Text style={styles.memberAvatarEmoji}>{confirm.contact.avatar_emoji}</Text>
-                    </View>
-                  ) : null}
+                <Pressable onPress={() => setViewing(confirm)}>
                   <Text style={styles.tripSummaryTitle}>
-                    {personIcon} {fullName(confirm.contact ?? { first_name: null, last_name: null }) ?? confirm.driver_username ?? 'Person'} ›
+                    {fullName(confirm.contact ?? { first_name: null, last_name: null }) ?? confirm.driver_username ?? 'Person'} ›
                   </Text>
                 </Pressable>
                 <Text style={styles.tripSummaryLine}>
@@ -1445,35 +1424,6 @@ function DriverPicker({
                       </View>
                     );
                   })
-                )}
-
-                {!loading && differentDay.length > 0 && (
-                  <>
-                    <Text style={styles.differentDayHeader}>Different day</Text>
-                    <Text style={styles.differentDaySub}>
-                      Same destination and timing would work, but none of these share a repeat day with you.
-                    </Text>
-                    {differentDay.map((c) => (
-                      <View key={c.driver_event_id} style={styles.candRow}>
-                        <Pressable style={{ flex: 1 }} onPress={() => setViewing(c)}>
-                          <Text style={styles.candName} numberOfLines={1}>
-                            {personIcon} {c.driver_username ?? 'Person'}
-                          </Text>
-                          <Text style={styles.candMeta} numberOfLines={1}>
-                            Only {recurrenceLabel(c.their_days ?? [])}
-                          </Text>
-                        </Pressable>
-                        {onCreateOneTime && (
-                          <Pressable
-                            onPress={() => onCreateOneTime(c)}
-                            style={[styles.reqBtn, styles.reqDecline]}
-                          >
-                            <Text style={styles.reqDeclineText}>One-time ride ›</Text>
-                          </Pressable>
-                        )}
-                      </View>
-                    ))}
-                  </>
                 )}
               </ScrollView>
             </>
@@ -1597,6 +1547,26 @@ function PastEventsModal({
             ))
           )}
         </ScrollView>
+      </View>
+    </Modal>
+  );
+}
+
+/** A simple centered, dismissible message — for one-line confirmations like
+ * "Ride accepted!" where the native `Alert.alert` reads oddly left-aligned
+ * with no way to center it (RN gives no styling hooks for the OS dialog). */
+function InfoModal({ message, onClose }: { message: string | null; onClose: () => void }) {
+  if (!message) return null;
+  return (
+    <Modal visible animationType="fade" transparent onRequestClose={onClose}>
+      <View style={styles.centerBackdrop}>
+        <Pressable style={{ flex: 1, position: 'absolute', inset: 0 }} onPress={onClose} />
+        <View style={styles.confirmCard}>
+          <Text style={[styles.confirmTitle, { textAlign: 'center' }]}>{message}</Text>
+          <Pressable onPress={onClose} style={[styles.addBtnLike, { marginTop: 16 }]}>
+            <Text style={styles.buttonText}>OK</Text>
+          </Pressable>
+        </View>
       </View>
     </Modal>
   );
@@ -2524,7 +2494,6 @@ export default function App() {
   const [picking, setPicking] = useState<EventOut | null>(null);
   const [pickerMode, setPickerMode] = useState<'choose' | 'invite'>('choose');
   const [candidates, setCandidates] = useState<CandidateDriver[]>([]);
-  const [differentDayCandidates, setDifferentDayCandidates] = useState<CandidateDriver[]>([]);
   const [candLoading, setCandLoading] = useState(false);
   const [sendingTo, setSendingTo] = useState<string | null>(null);
   const [pickMessage, setPickMessage] = useState('');
@@ -2550,6 +2519,8 @@ export default function App() {
   // "This ride's details changed" prompts (the counterpart edited their
   // linked event), one per linked ride.
   const [editNotices, setEditNotices] = useState<EditNotice[]>([]);
+  // A one-line centered confirmation (e.g. "Ride accepted!") — see InfoModal.
+  const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
   // Redeeming a driver's invite code (only drivers share codes). Always
   // creates a FRESH rider event prefilled from the driver's trip — see
@@ -2568,10 +2539,6 @@ export default function App() {
   // Set when the form is open to EDIT one of the account's own existing
   // events (as opposed to creating a new one, or redeeming a code).
   const [editingEvent, setEditingEvent] = useState<EventOut | null>(null);
-  // Set when the form is open to create a brand-new event STARTING FROM a
-  // "different day" candidate (see DriverPicker) — fully editable, just
-  // prefilled, submits as a normal new event.
-  const [formTemplate, setFormTemplate] = useState<NewEventTemplate | null>(null);
   const [pendingRedeemCode, setPendingRedeemCode] = useState<string | null>(null);
 
   // Debounced code lookup: once it looks like a complete code, fetch what
@@ -2623,18 +2590,17 @@ export default function App() {
   // AddTripForm derives a lot of its own state (role, destination, home,
   // times, ...) from its props via `useState(propValue)` — which only runs
   // on the component's FIRST mount. If the form is already open (e.g. from
-  // a previous "+ Add event") and something calls openForm/openEditForm/
-  // openTemplateForm again WITHOUT it ever having closed in between, React
-  // reuses the same mounted instance (formVisible was already true, so
-  // nothing forces it to unmount) and every one of those fields silently
-  // keeps its OLD value instead of picking up the new prefill/editing/
-  // template — e.g. redeeming an invite code right after glancing at a
-  // blank "New event" form left `role` stuck at null (triggering a bogus
-  // "pick a role" error even though redeeming should force rider) and
-  // `dest` stuck at null (a blank destination line). Bumping this key on
-  // every open forces a real remount every time, so the form's props-derived
-  // state is always freshly (re)initialized, regardless of whatever was
-  // mounted before.
+  // a previous "+ Add event") and something calls openForm/openEditForm
+  // again WITHOUT it ever having closed in between, React reuses the same
+  // mounted instance (formVisible was already true, so nothing forces it to
+  // unmount) and every one of those fields silently keeps its OLD value
+  // instead of picking up the new prefill/editing state — e.g. redeeming an
+  // invite code right after glancing at a blank "New event" form left
+  // `role` stuck at null (triggering a bogus "pick a role" error even
+  // though redeeming should force rider) and `dest` stuck at null (a blank
+  // destination line). Bumping this key on every open forces a real
+  // remount every time, so the form's props-derived state is always freshly
+  // (re)initialized, regardless of whatever was mounted before.
   const [formInstanceKey, setFormInstanceKey] = useState(0);
   const [placing, setPlacing] = useState(false);
   const [pendingHome, setPendingHome] = useState<{ lat: number; lng: number; label?: string } | null>(null);
@@ -2816,7 +2782,6 @@ export default function App() {
     setChat(null);
     setPicking(null);
     setCandidates([]);
-    setDifferentDayCandidates([]);
     setPendingHome(null);
     setFormVisible(false);
     setPlacing(false);
@@ -2918,7 +2883,6 @@ export default function App() {
     }
     setEventPrefill(prefill);
     setEditingEvent(null);
-    setFormTemplate(null);
     setPendingHome(home);
     setFormVisible(true);
     setFormInstanceKey((k) => k + 1);
@@ -2932,22 +2896,7 @@ export default function App() {
   function openEditForm(event: EventOut) {
     setEventPrefill(null);
     setEditingEvent(event);
-    setFormTemplate(null);
     setPendingHome({ lat: event.trip.origin.lat, lng: event.trip.origin.lng, label: home?.label });
-    setFormVisible(true);
-    setFormInstanceKey((k) => k + 1);
-  }
-  // Start a brand-new event prefilled from a "different day" candidate
-  // (same profile-completeness gate as a normal new event).
-  function openTemplateForm(template: NewEventTemplate) {
-    if (profileComplete === false) {
-      setProfileVisible(true);
-      return;
-    }
-    setEventPrefill(null);
-    setEditingEvent(null);
-    setFormTemplate(template);
-    setPendingHome(home);
     setFormVisible(true);
     setFormInstanceKey((k) => k + 1);
   }
@@ -2965,7 +2914,6 @@ export default function App() {
     setPendingHome(null);
     setEventPrefill(null);
     setEditingEvent(null);
-    setFormTemplate(null);
     setPendingRedeemCode(null);
   }
   function togglePlacing() {
@@ -3025,7 +2973,7 @@ export default function App() {
         const code = redeemCodeToUse;
         try {
           await redeemInvite(ownerId, code, created.id);
-          Alert.alert('Ride accepted!');
+          setSuccessMessage('Ride accepted!');
         } catch (e) {
           Alert.alert('Event added', `But redeeming the code failed: ${e instanceof Error ? e.message : String(e)}`);
         }
@@ -3201,14 +3149,12 @@ export default function App() {
     setPickerMode(mode);
     setPickMessage('');
     setCandidates([]);
-    setDifferentDayCandidates([]);
     setCandLoading(true);
     try {
       const result = mode === 'choose'
         ? await getCandidates(ownerId, event.id)
         : await getRiderCandidates(ownerId, event.id);
       setCandidates(result.candidates);
-      setDifferentDayCandidates(result.differentDay);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -3217,18 +3163,6 @@ export default function App() {
   }
   const openPicker = (event: EventOut) => openPickerWith(event, 'choose');
   const openInvite = (event: EventOut) => openPickerWith(event, 'invite');
-
-  // A "different day" candidate isn't directly bookable (no shared repeat
-  // day) — instead, open a new one-time event prefilled from their trip, in
-  // the SAME role as whatever I'm currently browsing as (rider if I was
-  // choosing a driver, driver if I was inviting riders), dated to the next
-  // time one of their actual days comes around.
-  function createOneTimeFromDifferentDay(candidate: CandidateDriver) {
-    if (!picking || !candidate.their_trip) return;
-    const tpl = templateForDifferentDay(candidate.their_trip, candidate.their_days ?? [], picking.trip.role);
-    setPicking(null);
-    openTemplateForm(tpl);
-  }
 
   // `targetId` is the OTHER person's event id (a driver event when choosing, a
   // rider event when inviting).
@@ -3795,6 +3729,8 @@ export default function App() {
         onClose={() => setRedeemOpen(false)}
       />
 
+      <InfoModal message={successMessage} onClose={() => setSuccessMessage(null)} />
+
       {profileVisible && token && (
         <ProfileScreen
           owner={token}
@@ -3851,13 +3787,11 @@ export default function App() {
         owner={ownerId}
         mode={pickerMode}
         candidates={candidates}
-        differentDay={differentDayCandidates}
         loading={candLoading}
         sendingTo={sendingTo}
         message={pickMessage}
         onMessage={setPickMessage}
         onSend={sendPick}
-        onCreateOneTime={createOneTimeFromDifferentDay}
         onClose={() => setPicking(null)}
         viewerHome={home}
         myPhoto={profile?.photo_base64 ?? null}
@@ -3876,7 +3810,6 @@ export default function App() {
           savedHomeLabel={home?.label ?? null}
           prefill={eventPrefill}
           editing={editingEvent ? editInitFromEvent(editingEvent) : null}
-          template={formTemplate}
           riderReady={riderReady}
           driverReady={driverReady}
           onTogglePlacing={togglePlacing}
@@ -4148,11 +4081,6 @@ const styles = StyleSheet.create({
   previewHint: { fontSize: 12, color: '#64748b', marginBottom: 8 },
   pickerSub: { fontSize: 13, color: '#64748b', marginBottom: 10 },
   pickerEmpty: { fontSize: 14, color: '#64748b', marginTop: 20, textAlign: 'center' },
-  differentDayHeader: {
-    fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#475569',
-    marginTop: 20, marginBottom: 2, textTransform: 'uppercase',
-  },
-  differentDaySub: { fontSize: 12, color: '#94a3b8', marginBottom: 8 },
   msgInput: {
     borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, paddingHorizontal: 12,
     paddingVertical: 10, fontSize: 14, color: '#111', minHeight: 44, marginBottom: 10,

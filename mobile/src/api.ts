@@ -322,10 +322,6 @@ export async function incomingRequests(
 
 export interface CandidatesResult {
   candidates: CandidateDriver[];
-  // Heading the same destination, time-of-day compatible, but on a day I
-  // don't currently repeat — surfaced separately so I can set up a one-time
-  // ride on one of THEIR actual days instead of never seeing them.
-  differentDay: CandidateDriver[];
 }
 
 /** Drivers this rider event could ask, cheapest detour first. */
@@ -334,8 +330,7 @@ export async function getCandidates(owner: string, eventId: string): Promise<Can
     `${BASE_URL}/events/${eventId}/candidates?owner=${encodeURIComponent(owner)}`,
   );
   if (!res.ok) throw new Error(`Loading drivers failed (${res.status})`);
-  const body = (await res.json()) as { candidates: CandidateDriver[]; different_day: CandidateDriver[] };
-  return { candidates: body.candidates, differentDay: body.different_day };
+  return (await res.json()) as CandidatesResult;
 }
 
 /** Riders a driver could invite (mirror of getCandidates, from the driver side). */
@@ -347,8 +342,7 @@ export async function getRiderCandidates(
     `${BASE_URL}/events/${driverEventId}/rider-candidates?owner=${encodeURIComponent(owner)}`,
   );
   if (!res.ok) throw new Error(`Loading riders failed (${res.status})`);
-  const body = (await res.json()) as { candidates: CandidateDriver[]; different_day: CandidateDriver[] };
-  return { candidates: body.candidates, differentDay: body.different_day };
+  return (await res.json()) as CandidatesResult;
 }
 
 /** The would-be carpool for ONE chosen pair, WITH real road geometry for the map.
