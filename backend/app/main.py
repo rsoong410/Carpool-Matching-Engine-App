@@ -812,8 +812,21 @@ def leave_group_event(group_event_id: str, body: LeaveGroupEventBody) -> dict[st
 # decline their own row. Nobody's role is ever chosen up front by a person;
 # it's always this solver's output.
 
+def _excepted_owners(group_event_id: str, occ_date: str | None, leg: str) -> frozenset[str]:
+    """Who's dropped out ENTIRELY for this one date (not just as a driver
+    candidate) — a 'both'-leg exception applies to either leg's solve.
+    Empty when `occ_date` is None: the series-wide default proposal isn't
+    tied to any real calendar date, so per-date drop-outs don't apply to it."""
+    if occ_date is None:
+        return frozenset()
+    return frozenset(
+        row["owner"] for row in db.exceptions_for_date(group_event_id, occ_date)
+        if row["leg"] in (leg, "both")
+    )
+
+
 def _leg_participants(
-    ge_row, leg: str, exclude_as_driver: frozenset[str] = frozenset()
+    ge_row, leg: str, exclude_as_driver: frozenset[str] = frozenset(), exclude_entirely: frozenset[str] = frozenset(),
 ) -> tuple[list[LegParticipant], dict[str, str]]:
     """Build this leg's synthetic Trips from the event's live participant
     rows. Returns (participants, trip_id -> owner) — the id map is needed
@@ -824,6 +837,8 @@ def _leg_participants(
     out: list[LegParticipant] = []
     id_to_owner: dict[str, str] = {}
     for row in db.list_participants(ge_row["id"], status="joined"):
+        if row["owner"] in exclude_entirely:
+            continue  # dropped out of this specific date — not a candidate at all, driver or rider
         origin = Location(lat=row["origin_lat"], lng=row["origin_lng"], label=row["origin_label"] or "")
         family = db.get_username(row["owner"]) or row["owner"]
         if leg == "outbound":
@@ -880,8 +895,10 @@ class ProposedLegOut(BaseModel):
 def _solve_and_persist_leg(
     ge_row, leg: str, occ_date: str | None, exclude_as_driver: frozenset[str] = frozenset()
 ) -> ProposedLegOut | None:
-    """None means nobody's even joined this leg — nothing to propose."""
-    participants, id_to_owner = _leg_participants(ge_row, leg, exclude_as_driver)
+    """None means nobody's even joined this leg (once occurrence exceptions
+    for `occ_date`, if any, are excluded) — nothing to propose."""
+    exclude_entirely = _excepted_owners(ge_row["id"], occ_date, leg)
+    participants, id_to_owner = _leg_participants(ge_row, leg, exclude_as_driver, exclude_entirely)
     if not participants:
         return None
     result = assign_roles(_router, participants)
@@ -945,8 +962,18 @@ def _leg_out_from_latest_generation(ge_row, leg: str, occ_date: str | None) -> P
     solver — rebuilds each car's route/timeline fresh from live participant
     data (so times/ETAs stay accurate even between propose calls), but keeps
     the already-decided driver/rider/order and everyone's accept/decline
-    exactly as persisted. None if nobody's proposed this leg yet."""
+    exactly as persisted. None if nobody's proposed this leg at all yet.
+
+    A specific `occ_date` with no date-specific override of its own (nobody
+    on THIS leg skipped THIS date) falls back to the series-wide default —
+    without this, asking "what does the return leg look like on the 12th"
+    when only the outbound leg has ever been touched for that date would
+    wrongly come back empty instead of showing the still-applicable default.
+    """
     generation = db.latest_generation(ge_row["id"], leg, occ_date)
+    if generation == 0 and occ_date is not None:
+        occ_date = None
+        generation = db.latest_generation(ge_row["id"], leg, occ_date)
     if generation == 0:
         return None
     assignment_rows = db.get_assignments(ge_row["id"], leg, occ_date, generation)
@@ -985,16 +1012,17 @@ def _leg_out_from_latest_generation(ge_row, leg: str, occ_date: str | None) -> P
 
 
 @app.get("/group-events/{group_event_id}/assignments", response_model=ProposeGroupEventResponse)
-def get_group_event_assignments(group_event_id: str, owner: str) -> ProposeGroupEventResponse:
-    """View the current proposal(s) without triggering a fresh solve —
-    e.g. to open the review screen, or after a poll tick."""
+def get_group_event_assignments(group_event_id: str, owner: str, occ_date: str | None = None) -> ProposeGroupEventResponse:
+    """View the current proposal(s) without triggering a fresh solve — e.g.
+    to open the review screen, or after a poll tick. `occ_date` views a
+    specific date's override (see .../skip) instead of the series default."""
     ge_row = db.get_group_event(group_event_id)
     participant = db.get_participant(group_event_id, owner)
     if ge_row is None or participant is None or participant["status"] != "joined":
         raise HTTPException(404, "no such group event for this owner")
     return ProposeGroupEventResponse(
-        outbound=_leg_out_from_latest_generation(ge_row, "outbound", None),
-        return_leg=_leg_out_from_latest_generation(ge_row, "return", None) if ge_row["two_way"] else None,
+        outbound=_leg_out_from_latest_generation(ge_row, "outbound", occ_date),
+        return_leg=_leg_out_from_latest_generation(ge_row, "return", occ_date) if ge_row["two_way"] else None,
     )
 
 
@@ -1030,6 +1058,66 @@ def respond_assignment(assignment_id: str, body: RespondAssignmentBody) -> Propo
                 ge_row, assignment["leg"], assignment["occ_date"], exclude_as_driver=frozenset({body.owner}),
             )
     return None
+
+
+# --- Per-occurrence drop-out (skip a single date) ---------------------------
+# "Not this Tuesday" without leaving the whole recurring series. Recorded as
+# an exception (see db.add_occurrence_exception), then that date's leg(s) are
+# immediately re-solved excluding the skipper entirely — simplest correct
+# rule: dropping a RIDER can never make a schedule LESS feasible (removing a
+# stop only shortens the route), so re-solving is always safe and cheap even
+# when, in principle, nothing needed to change; dropping the DRIVER genuinely
+# does need a fresh proposal for that date. Rather than special-case the
+# rider path to skip the (harmless, always-correct) re-solve, we just always
+# re-solve — one rule, not two, and it's never wrong.
+
+class SkipOccurrenceBody(BaseModel):
+    owner: str
+    occ_date: str   # real ISO date, e.g. '2026-07-07'
+    leg: str        # 'outbound' | 'return' | 'both'
+
+
+def _resolve_affected_legs(ge_row, occ_date: str, leg: str) -> ProposeGroupEventResponse:
+    """Re-solve (and persist a date-specific override for) whichever leg(s)
+    this skip/unskip actually touches; the OTHER leg is just VIEWED (with
+    the series-wide fallback), since nothing about it changed."""
+    legs_touched = {"outbound", "return"} if leg == "both" else {leg}
+    outbound = (
+        _solve_and_persist_leg(ge_row, "outbound", occ_date) if "outbound" in legs_touched
+        else _leg_out_from_latest_generation(ge_row, "outbound", occ_date)
+    )
+    return_leg = None
+    if ge_row["two_way"]:
+        return_leg = (
+            _solve_and_persist_leg(ge_row, "return", occ_date) if "return" in legs_touched
+            else _leg_out_from_latest_generation(ge_row, "return", occ_date)
+        )
+    return ProposeGroupEventResponse(outbound=outbound, return_leg=return_leg)
+
+
+@app.post("/group-events/{group_event_id}/skip", response_model=ProposeGroupEventResponse)
+def skip_occurrence(group_event_id: str, body: SkipOccurrenceBody) -> ProposeGroupEventResponse:
+    if body.leg not in ("outbound", "return", "both"):
+        raise HTTPException(422, "leg must be 'outbound', 'return', or 'both'")
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, body.owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    db.add_occurrence_exception(group_event_id, body.owner, body.occ_date, body.leg)
+    return _resolve_affected_legs(ge_row, body.occ_date, body.leg)
+
+
+@app.delete("/group-events/{group_event_id}/skip", response_model=ProposeGroupEventResponse)
+def unskip_occurrence(group_event_id: str, owner: str, occ_date: str, leg: str) -> ProposeGroupEventResponse:
+    """Un-skip — back in for that date, re-solved to include you again."""
+    if leg not in ("outbound", "return", "both"):
+        raise HTTPException(422, "leg must be 'outbound', 'return', or 'both'")
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    db.remove_occurrence_exception(group_event_id, owner, occ_date, leg)
+    return _resolve_affected_legs(ge_row, occ_date, leg)
 
 
 @app.get("/geocode", response_model=GeocodeResponse)

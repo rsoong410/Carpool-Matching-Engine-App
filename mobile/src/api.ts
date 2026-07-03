@@ -320,6 +320,22 @@ export async function getGroupEventAssignments(owner: string, groupEventId: stri
 export const respondAssignment = (owner: string, assignmentId: string, decision: 'accept' | 'decline') =>
   postJson<ProposedLeg | null>(`/assignments/${encodeURIComponent(assignmentId)}/respond`, { owner, decision });
 
+/** Drop out of a SINGLE occurrence ("not this Tuesday") without leaving the
+ * whole recurring series — `leg` is 'outbound' | 'return' | 'both'. */
+export const skipOccurrence = (owner: string, groupEventId: string, occDate: string, leg: string) =>
+  postJson<ProposeResult>(`/group-events/${encodeURIComponent(groupEventId)}/skip`, { owner, occ_date: occDate, leg });
+
+/** Un-skip — back in for that date. */
+export async function unskipOccurrence(owner: string, groupEventId: string, occDate: string, leg: string): Promise<ProposeResult> {
+  const res = await fetch(
+    `${BASE_URL}/group-events/${encodeURIComponent(groupEventId)}/skip?owner=${encodeURIComponent(owner)}`
+    + `&occ_date=${encodeURIComponent(occDate)}&leg=${encodeURIComponent(leg)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) throw new Error(`That didn't work (${res.status})`);
+  return (await res.json()) as ProposeResult;
+}
+
 // --- persistent events -----------------------------------------------------
 /** All my saved events (each with its current match). */
 export async function listEvents(owner: string): Promise<EventOut[]> {

@@ -7,9 +7,9 @@
  */
 
 import { useEffect, useState } from 'react';
-import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
+import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { getGroupEventAssignments, proposeGroupEvent, respondAssignment } from './api';
+import { getGroupEventAssignments, proposeGroupEvent, respondAssignment, skipOccurrence, unskipOccurrence } from './api';
 import { ProposedAssignmentSection } from './ProposedAssignmentView';
 import { hhmm } from './theme';
 import { GroupEvent, Participant, ProposedLeg } from './types';
@@ -80,6 +80,49 @@ export function GroupEventDetail({
     }
   }
 
+  // "Not this Tuesday" without leaving the recurring series. Tracked locally
+  // per session (there's no "list my skips" endpoint yet — un-skip works by
+  // entering the same date again, same as skip does) rather than persisted
+  // UI state; the actual skip/unskip itself is fully server-side and durable.
+  const [skipDate, setSkipDate] = useState('');
+  const [skippedDates, setSkippedDates] = useState<string[]>([]);
+  const [skipBusy, setSkipBusy] = useState(false);
+  const [skipError, setSkipError] = useState<string | null>(null);
+
+  function parseSkipDate(): string | null {
+    const m = skipDate.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!m) return null;
+    const [, mo, day, yr] = m;
+    return `${yr}-${mo.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  }
+
+  async function doSkip() {
+    const iso = parseSkipDate();
+    if (!iso) { setSkipError('Enter a date like 7/15/2026'); return; }
+    setSkipBusy(true);
+    setSkipError(null);
+    try {
+      await skipOccurrence(meId, event.id, iso, 'both');
+      setSkippedDates((cur) => (cur.includes(iso) ? cur : [...cur, iso]));
+    } catch (e) {
+      setSkipError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSkipBusy(false);
+    }
+  }
+
+  async function doUnskip(iso: string) {
+    setSkipBusy(true);
+    try {
+      await unskipOccurrence(meId, event.id, iso, 'both');
+      setSkippedDates((cur) => cur.filter((d) => d !== iso));
+    } catch (e) {
+      setSkipError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSkipBusy(false);
+    }
+  }
+
   async function share() {
     try {
       await Share.share({
@@ -137,6 +180,35 @@ export function GroupEventDetail({
             </View>
           )}
 
+          {mine && event.days.length > 0 && (
+            <View style={{ marginTop: 16 }}>
+              <Text style={styles.sectionLabel}>Skip a single date</Text>
+              <Text style={styles.mineLine}>
+                Change of plans just this once? Drop out of one occurrence without leaving the series.
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                <TextInput
+                  style={styles.dateInput}
+                  placeholder="M/D/YYYY"
+                  value={skipDate}
+                  onChangeText={setSkipDate}
+                />
+                <Pressable onPress={doSkip} disabled={skipBusy} style={[styles.skipBtn, skipBusy && { opacity: 0.6 }]}>
+                  <Text style={styles.skipBtnText}>{skipBusy ? '…' : 'Skip'}</Text>
+                </Pressable>
+              </View>
+              {skipError && <Text style={styles.error}>{skipError}</Text>}
+              {skippedDates.map((d) => (
+                <View key={d} style={styles.row}>
+                  <Text style={styles.name}>Skipped {d}</Text>
+                  <Pressable onPress={() => doUnskip(d)} disabled={skipBusy}>
+                    <Text style={styles.linkText}>Undo</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
+
           <Text style={styles.sectionLabel}>
             {event.participants.length} participant{event.participants.length === 1 ? '' : 's'}
           </Text>
@@ -174,6 +246,13 @@ const styles = StyleSheet.create({
   mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
   linkText: { fontSize: 14, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   leaveText: { fontSize: 14, color: '#dc2626', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  dateInput: {
+    flex: 1, borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
+    paddingHorizontal: 12, paddingVertical: 8, fontSize: 14,
+  },
+  skipBtn: { backgroundColor: '#0f172a', borderRadius: 10, paddingHorizontal: 16, justifyContent: 'center' },
+  skipBtnText: { color: '#fff', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  error: { color: '#dc2626', fontSize: 13, marginTop: 6 },
   sectionLabel: {
     fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
     textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 20, marginBottom: 6,

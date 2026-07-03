@@ -584,6 +584,76 @@ def test_accept_assignment_confirms_seat():
     assert owner_member["response"] == "accepted"
 
 
+def test_skip_single_occurrence_excludes_participant_that_date_only():
+    """Dropping out of one date doesn't touch the series-wide default."""
+    a = client.post("/signup", json={"username": f"skip-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    c = client.post("/signup", json={"username": f"skip-c-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": c["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=False),
+    })
+    client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]})  # series-wide default
+
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+    skipped = client.post(f"/group-events/{ge['id']}/skip", json={
+        "owner": c["token"], "occ_date": occ_date, "leg": "outbound",
+    }).json()
+    that_date_owners = {m["owner"] for car in skipped["outbound"]["cars"] for m in car["members"]}
+    assert c["token"] not in that_date_owners
+    assert a["token"] in that_date_owners
+
+    # The series-wide (no occ_date) proposal is untouched.
+    series = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": a["token"]}).json()
+    series_owners = {m["owner"] for car in series["outbound"]["cars"] for m in car["members"]}
+    assert c["token"] in series_owners
+
+
+def test_skip_one_leg_keeps_the_other():
+    a = client.post("/signup", json={"username": f"skipleg-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], two_way=True,
+        participant=_participant(37.7560, -122.4290, out=True, ret=True, two_way=True, can_drive=True, seats=3),
+    )).json()
+    p = client.post("/signup", json={"username": f"skipleg-p-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": p["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, out=True, ret=True, can_drive=False),
+    })
+    client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]})
+
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+    result = client.post(f"/group-events/{ge['id']}/skip", json={
+        "owner": p["token"], "occ_date": occ_date, "leg": "outbound",
+    }).json()
+    outbound_owners = {m["owner"] for car in result["outbound"]["cars"] for m in car["members"]}
+    return_owners = {m["owner"] for car in result["return_leg"]["cars"] for m in car["members"]}
+    assert p["token"] not in outbound_owners
+    assert p["token"] in return_owners
+
+
+def test_unskip_restores_participant():
+    a = client.post("/signup", json={"username": f"unskip-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    c = client.post("/signup", json={"username": f"unskip-c-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": c["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=False),
+    })
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+    client.post(f"/group-events/{ge['id']}/skip", json={"owner": c["token"], "occ_date": occ_date, "leg": "outbound"})
+
+    restored = client.delete(f"/group-events/{ge['id']}/skip", params={
+        "owner": c["token"], "occ_date": occ_date, "leg": "outbound",
+    }).json()
+    restored_owners = {m["owner"] for car in restored["outbound"]["cars"] for m in car["members"]}
+    assert c["token"] in restored_owners
+
+
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():
     """A hard DELETE of the `users` row would orphan `get_username` lookups for
     any chat thread the chat-persistence cleanup deliberately kept around,

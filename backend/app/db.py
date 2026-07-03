@@ -390,6 +390,21 @@ def init_db() -> None:
                    PRIMARY KEY (assignment_id, owner)
                )"""
         )
+        # A participant dropping out of a SINGLE occurrence of a recurring
+        # group event ("not this Tuesday") without leaving the whole series.
+        # `leg` lets someone skip just one direction that day ('outbound' or
+        # 'return') or both ('both'). Presence of a row is the whole state —
+        # there's no separate "excused" flag, un-skipping is just deleting it.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS occurrence_exceptions (
+                   group_event_id TEXT NOT NULL,
+                   owner          TEXT NOT NULL,
+                   occ_date       TEXT NOT NULL,   -- real ISO date, e.g. '2026-07-07'
+                   leg            TEXT NOT NULL,   -- 'outbound' | 'return' | 'both'
+                   created_at     TEXT NOT NULL,
+                   PRIMARY KEY (group_event_id, owner, occ_date, leg)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2038,5 +2053,49 @@ def set_assignment_member_response(assignment_id: str, owner: str, response: str
         )
         conn.commit()
         return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# --- Occurrence exceptions (skip a single date) -----------------------------
+def add_occurrence_exception(group_event_id: str, owner: str, occ_date: str, leg: str) -> None:
+    """Record a drop-out for one date (idempotent — skipping twice is a
+    no-op, not an error)."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT OR IGNORE INTO occurrence_exceptions
+               (group_event_id, owner, occ_date, leg, created_at) VALUES (?,?,?,?,?)""",
+            (group_event_id, owner, occ_date, leg, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def remove_occurrence_exception(group_event_id: str, owner: str, occ_date: str, leg: str) -> bool:
+    """Un-skip — you're back in for that date. Returns False if you hadn't
+    skipped it in the first place."""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """DELETE FROM occurrence_exceptions
+               WHERE group_event_id = ? AND owner = ? AND occ_date = ? AND leg = ?""",
+            (group_event_id, owner, occ_date, leg),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def exceptions_for_date(group_event_id: str, occ_date: str) -> list[sqlite3.Row]:
+    """Every drop-out recorded for this event on this specific date."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM occurrence_exceptions WHERE group_event_id = ? AND occ_date = ?",
+            (group_event_id, occ_date),
+        ).fetchall()
     finally:
         conn.close()
