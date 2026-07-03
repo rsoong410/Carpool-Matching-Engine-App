@@ -17,10 +17,11 @@
  * backend supplies it, falling back to straight segments between stops otherwise.
  */
 
-import { useEffect, useMemo, useRef } from 'react';
+import { useContext, useEffect, useMemo, useRef } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { WebView } from 'react-native-webview';
 
+import { PeopleContext } from './people';
 import {
   CARPOOL_COLORS,
   DESTINATION,
@@ -709,6 +710,33 @@ export function CarpoolMap({
   height?: number;
 }) {
   const ref = useRef<WebView>(null);
+  // The global username -> photo/avatar registry (see ./people.ts). Every
+  // trip on this map carries its person's username in `family`, so pins can
+  // resolve their look here without each screen hand-plumbing id-keyed
+  // lookups. Explicit photosById/avatarsById props still win per trip id —
+  // they're the more specific claim (e.g. "You" mapped to the profile photo).
+  const people = useContext(PeopleContext);
+  const { effectivePhotos, effectiveAvatars } = useMemo(() => {
+    const everyTrip: Trip[] = [
+      ...trips,
+      ...[...carpools, ...pendingCarpools, ...unconfirmedCarpools, ...previewCarpools]
+        .flatMap((cp) => [cp.driver, ...cp.riders]),
+      ...soloRoutes.map((s) => s.trip),
+      ...previewRoutes.map((p) => p.trip),
+    ];
+    const photos: Record<string, string | undefined> = {};
+    const avatars: Record<string, string | undefined> = {};
+    everyTrip.forEach((t) => {
+      const ph = people.photos[t.family];
+      const av = people.avatars[t.family];
+      if (ph) photos[t.id] = ph;
+      if (av) avatars[t.id] = av;
+    });
+    Object.entries(photosById).forEach(([id, v]) => { if (v) photos[id] = v; });
+    Object.entries(avatarsById).forEach(([id, v]) => { if (v) avatars[id] = v; });
+    return { effectivePhotos: photos, effectiveAvatars: avatars };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [JSON.stringify({ trips, carpools, pendingCarpools, unconfirmedCarpools, previewCarpools, soloRoutes, previewRoutes, photosById, avatarsById }), people]);
   // Rebuild the page only when the underlying data MEANINGFULLY changes —
   // `trips`/`carpools`/`soloRoutes` arrive as freshly-constructed arrays on
   // every parent render (every 8s poll tick, and more), so comparing them by
@@ -717,9 +745,9 @@ export function CarpoolMap({
   // far more often than the actual map content ever changed. Comparing a
   // stringified snapshot instead means an unchanged poll result is a no-op.
   // (NOT liveDriver — that's synced in place so polling stays smooth.)
-  const dataKey = JSON.stringify({ trips, carpools, meId, pendingCarpools, soloRoutes, homeFallback, unconfirmedCarpools, photosById, previewRoutes, previewCarpools, avatarsById });
+  const dataKey = JSON.stringify({ trips, carpools, meId, pendingCarpools, soloRoutes, homeFallback, unconfirmedCarpools, photosById: effectivePhotos, previewRoutes, previewCarpools, avatarsById: effectiveAvatars });
   const html = useMemo(
-    () => buildHtml(trips, carpools, meId, pendingCarpools, liveDriver, soloRoutes, homeFallback, unconfirmedCarpools, photosById, previewRoutes, previewCarpools, avatarsById),
+    () => buildHtml(trips, carpools, meId, pendingCarpools, liveDriver, soloRoutes, homeFallback, unconfirmedCarpools, effectivePhotos, previewRoutes, previewCarpools, effectiveAvatars),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [dataKey],
   );

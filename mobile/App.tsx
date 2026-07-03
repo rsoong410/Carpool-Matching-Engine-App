@@ -18,7 +18,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Clipboard from 'expo-clipboard';
 import * as Location from 'expo-location';
 import { StatusBar } from 'expo-status-bar';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -71,6 +71,7 @@ import { ChatListModal } from './src/ChatListModal';
 import { ChatModal } from './src/ChatModal';
 import { isConfirmedEvent, scheduleLines } from './src/eventStatus';
 import { LoginScreen } from './src/LoginScreen';
+import { PeopleContext, PeopleLooks } from './src/people';
 import { ProfileScreen } from './src/ProfileScreen';
 import { Timeline } from './src/Timeline';
 import {
@@ -1030,14 +1031,31 @@ function MultiRiderPreview({
     <View style={{ marginTop: 16 }}>
       <Text style={styles.sectionTitle}>
         {hasPending
-          ? `If you accept ${pendingMembers.map((m) => m.username).join(' and ')}`
+          ? pendingMembers.length > 1 ? 'Pending requests' : 'Pending request'
           : canReorder ? `Itinerary (${order.length} riders)` : 'Who’s in this car'}
       </Text>
-      {hasPending && (
-        <Text style={styles.previewHint}>
-          This combined route only happens if you accept — nothing's confirmed yet.
-        </Text>
-      )}
+      {/* Pending deciders lead the section — who's asking and the
+          Accept/Decline actions come first, then what saying yes would
+          actually mean (ETA, route, itinerary) below them. */}
+      {onRespond && pendingMembers.map((m) => m.requestId && (
+        <View key={m.requestId} style={styles.askRow}>
+          <Text style={styles.askName} numberOfLines={1}>⏳ {m.username} (pending)</Text>
+          <Pressable
+            onPress={() => onRespond(m.requestId!, 'decline')}
+            disabled={respondingId === m.requestId}
+            style={[styles.reqBtn, styles.reqDecline, respondingId === m.requestId && { opacity: 0.5 }]}
+          >
+            <Text style={styles.reqDeclineText}>Decline</Text>
+          </Pressable>
+          <Pressable
+            onPress={() => onRespond(m.requestId!, 'accept')}
+            disabled={respondingId === m.requestId}
+            style={[styles.reqBtn, styles.reqAccept, respondingId === m.requestId && { opacity: 0.5 }]}
+          >
+            <Text style={styles.reqAcceptText}>Accept</Text>
+          </Pressable>
+        </View>
+      ))}
       {/* Keep showing the PREVIOUS preview (map/timeline/button) while a new
           one loads, just dimmed — collapsing it down to a bare spinner on
           every single reorder tap made the content above shrink and
@@ -1054,55 +1072,45 @@ function MultiRiderPreview({
       )}
       {preview && preview.feasible && preview.carpool && (
         <View style={state === 'loading' ? { opacity: 0.5 } : undefined}>
+          {hasPending ? (
+            <Text style={styles.previewHint}>
+              {preview.carpool.estimated_arrival
+                ? `If accepted: Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
+                : 'If accepted:'}
+              {preview.carpool.total_detour_minutes != null
+                ? ` · +${Math.round(preview.carpool.total_detour_minutes)} min detour`
+                : ''}
+            </Text>
+          ) : showRoutePreview && (
+            <Text style={styles.previewEta}>
+              {preview.carpool.estimated_arrival
+                ? `Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
+                : ''}
+              {preview.carpool.total_detour_minutes != null
+                ? ` · +${Math.round(preview.carpool.total_detour_minutes)} min detour`
+                : ''}
+            </Text>
+          )}
           {showRoutePreview && (
-            <>
-              <Text style={[styles.previewEta, hasPending && { color: '#b45309' }]}>
-                {preview.carpool.estimated_arrival
-                  ? `${hasPending ? 'If accepted: ' : ''}Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
-                  : ''}
-                {preview.carpool.total_detour_minutes != null
-                  ? ` · +${Math.round(preview.carpool.total_detour_minutes)} min detour`
-                  : ''}
-              </Text>
-              <View style={styles.previewMap}>
-                <CarpoolMap
-                  trips={[preview.carpool.driver, ...preview.carpool.riders]}
-                  carpools={hasPending ? [] : [preview.carpool]}
-                  unconfirmedCarpools={hasPending ? [preview.carpool] : []}
-                  meId={meId}
-                  selectedId={null}
-                  onSelect={() => {}}
-                  photosById={photosById}
-                  avatarsById={avatarsById}
-                  height={200}
-                />
-              </View>
-            </>
+            <View style={styles.previewMap}>
+              <CarpoolMap
+                trips={[preview.carpool.driver, ...preview.carpool.riders]}
+                carpools={hasPending ? [] : [preview.carpool]}
+                unconfirmedCarpools={hasPending ? [preview.carpool] : []}
+                meId={meId}
+                selectedId={null}
+                onSelect={() => {}}
+                photosById={photosById}
+                avatarsById={avatarsById}
+                height={200}
+              />
+            </View>
           )}
           <Timeline
             timeline={preview.carpool.timeline}
             color={hasPending ? '#b45309' : undefined}
             reorder={canReorder ? { count: order.length, onMove: move } : undefined}
           />
-          {onRespond && pendingMembers.map((m) => m.requestId && (
-            <View key={m.requestId} style={styles.askRow}>
-              <Text style={styles.askName} numberOfLines={1}>⏳ {m.username} (pending)</Text>
-              <Pressable
-                onPress={() => onRespond(m.requestId!, 'decline')}
-                disabled={respondingId === m.requestId}
-                style={[styles.reqBtn, styles.reqDecline, respondingId === m.requestId && { opacity: 0.5 }]}
-              >
-                <Text style={styles.reqDeclineText}>Decline</Text>
-              </Pressable>
-              <Pressable
-                onPress={() => onRespond(m.requestId!, 'accept')}
-                disabled={respondingId === m.requestId}
-                style={[styles.reqBtn, styles.reqAccept, respondingId === m.requestId && { opacity: 0.5 }]}
-              >
-                <Text style={styles.reqAcceptText}>Accept</Text>
-              </Pressable>
-            </View>
-          ))}
           {allAccepted && orderChanged && (
             <Pressable
               onPress={confirmSave}
@@ -2420,12 +2428,6 @@ function EventDetailBody({
               <Timeline timeline={cp.timeline} />
             </>
           )}
-          {isDriver && owner && cp.riders.length > 0 && (
-            <HeadingOutNudge
-              owner={owner}
-              riders={event.chat_targets.filter((t) => t.status === 'accepted')}
-            />
-          )}
           {isRider && confirmed && owner && event.request_id && (
             <RateDriver
               owner={owner}
@@ -2441,35 +2443,8 @@ function EventDetailBody({
           )}
         </>
       )}
-      {isDriver && event.invite_code && !seatsFull && (
-        <InviteCodeShare
-          code={event.invite_code}
-          isPrivate={event.is_private}
-          redeemedBy={event.invite_redeemed_by}
-        />
-      )}
       {isDriver && (
         <>
-          {event.pending_invite_requests.length > 0 && (
-            <View style={{ marginTop: 12 }}>
-              <Text style={styles.sectionTitle}>Invited, waiting on their reply</Text>
-              {event.pending_invite_requests.map((inv) => (
-                <View key={inv.request_id} style={styles.invitedRow}>
-                  <Text style={styles.invitedName} numberOfLines={1}>
-                    {inv.username ?? 'A rider'}
-                  </Text>
-                  <Pressable onPress={() => onCancelRequest(inv.request_id)}>
-                    <Text style={styles.invitedCancel}>Cancel</Text>
-                  </Pressable>
-                </View>
-              ))}
-            </View>
-          )}
-          {!event.is_private && !seatsFull && (
-            <Pressable onPress={onInvite} style={styles.subtleLinkBtn} hitSlop={6}>
-              <Text style={styles.subtleLinkText}>+ Find riders to invite</Text>
-            </Pressable>
-          )}
           {owner && showMultiPreview && (
             <MultiRiderPreview
               owner={owner}
@@ -2489,14 +2464,28 @@ function EventDetailBody({
           )}
           {singlePendingPreview && singlePendingPreview.preview_carpool && (
             <View style={{ marginTop: 16 }}>
-              <Text style={styles.sectionTitle}>
-                If you accept {singlePendingPreview.counterpart_username ?? 'this rider'}
-              </Text>
-              <Text style={styles.previewHint}>
-                This route only happens if you accept — nothing's confirmed yet.
-              </Text>
+              <Text style={styles.sectionTitle}>Pending request</Text>
+              <View style={styles.askRow}>
+                <Text style={styles.askName} numberOfLines={1}>
+                  ⏳ {singlePendingPreview.counterpart_username ?? 'A rider'} (pending)
+                </Text>
+                <Pressable
+                  onPress={() => onRespondInvite(singlePendingPreview.id, 'decline')}
+                  disabled={respondingId === singlePendingPreview.id}
+                  style={[styles.reqBtn, styles.reqDecline, respondingId === singlePendingPreview.id && { opacity: 0.5 }]}
+                >
+                  <Text style={styles.reqDeclineText}>Decline</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => onRespondInvite(singlePendingPreview.id, 'accept')}
+                  disabled={respondingId === singlePendingPreview.id}
+                  style={[styles.reqBtn, styles.reqAccept, respondingId === singlePendingPreview.id && { opacity: 0.5 }]}
+                >
+                  <Text style={styles.reqAcceptText}>Accept</Text>
+                </Pressable>
+              </View>
               {singlePendingPreview.preview_carpool.estimated_arrival && (
-                <Text style={[styles.previewEta, { color: '#b45309' }]}>
+                <Text style={styles.previewHint}>
                   If accepted: ETA {hhmmRange(
                     singlePendingPreview.preview_carpool.estimated_arrival,
                     singlePendingPreview.preview_carpool.estimated_arrival_latest,
@@ -2520,25 +2509,6 @@ function EventDetailBody({
                 />
               </View>
               <Timeline timeline={singlePendingPreview.preview_carpool.timeline} color="#b45309" />
-              <View style={styles.askRow}>
-                <Text style={styles.askName} numberOfLines={1}>
-                  ⏳ {singlePendingPreview.counterpart_username ?? 'A rider'} (pending)
-                </Text>
-                <Pressable
-                  onPress={() => onRespondInvite(singlePendingPreview.id, 'decline')}
-                  disabled={respondingId === singlePendingPreview.id}
-                  style={[styles.reqBtn, styles.reqDecline, respondingId === singlePendingPreview.id && { opacity: 0.5 }]}
-                >
-                  <Text style={styles.reqDeclineText}>Decline</Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => onRespondInvite(singlePendingPreview.id, 'accept')}
-                  disabled={respondingId === singlePendingPreview.id}
-                  style={[styles.reqBtn, styles.reqAccept, respondingId === singlePendingPreview.id && { opacity: 0.5 }]}
-                >
-                  <Text style={styles.reqAcceptText}>Accept</Text>
-                </Pressable>
-              </View>
             </View>
           )}
         </>
@@ -2571,6 +2541,42 @@ function EventDetailBody({
             </Pressable>
           ))}
         </View>
+      )}
+      {/* Secondary driver tools live at the bottom, below Chat — heading-out
+          nudge, invite code, outstanding invites, and finding more riders
+          are all "extras," not part of reading this event's actual state. */}
+      {isDriver && cp && confirmed && owner && cp.riders.length > 0 && (
+        <HeadingOutNudge
+          owner={owner}
+          riders={event.chat_targets.filter((t) => t.status === 'accepted')}
+        />
+      )}
+      {isDriver && event.invite_code && !seatsFull && (
+        <InviteCodeShare
+          code={event.invite_code}
+          isPrivate={event.is_private}
+          redeemedBy={event.invite_redeemed_by}
+        />
+      )}
+      {isDriver && event.pending_invite_requests.length > 0 && (
+        <View style={{ marginTop: 12 }}>
+          <Text style={styles.sectionTitle}>Invited, waiting on their reply</Text>
+          {event.pending_invite_requests.map((inv) => (
+            <View key={inv.request_id} style={styles.invitedRow}>
+              <Text style={styles.invitedName} numberOfLines={1}>
+                {inv.username ?? 'A rider'}
+              </Text>
+              <Pressable onPress={() => onCancelRequest(inv.request_id)}>
+                <Text style={styles.invitedCancel}>Cancel</Text>
+              </Pressable>
+            </View>
+          ))}
+        </View>
+      )}
+      {isDriver && !event.is_private && !seatsFull && (
+        <Pressable onPress={onInvite} style={styles.subtleLinkBtn} hitSlop={6}>
+          <Text style={styles.subtleLinkText}>+ Find riders to invite</Text>
+        </Pressable>
       )}
       {(canCancel || canCancelAllRiders || canMarkDone) && (
         <View style={styles.bottomActionRow}>
@@ -3555,6 +3561,33 @@ export default function App() {
     setDetail(null);
   }
 
+  // The global username -> photo/avatar registry (see src/people.ts): every
+  // contact card the app has already fetched, from any screen's data, pooled
+  // once — CarpoolMap resolves each pin's look from this by the trip's
+  // `family` (username), so a person's avatar follows them onto EVERY map
+  // instead of depending on which contacts this particular screen happened
+  // to carry.
+  const peopleLooks: PeopleLooks = useMemo(() => {
+    const photos: Record<string, string> = {};
+    const avatars: Record<string, string> = {};
+    const add = (c: ContactOut | null | undefined) => {
+      if (!c?.username) return;
+      if (c.photo_base64) photos[c.username] = c.photo_base64;
+      if (c.avatar_emoji) avatars[c.username] = c.avatar_emoji;
+    };
+    events.forEach((e) => {
+      e.contacts.forEach(add);
+      e.outgoing_requests.forEach((o) => o.contacts.forEach(add));
+      e.incoming_invites.forEach((o) => o.contacts.forEach(add));
+    });
+    incoming.forEach((r) => add(r.contact));
+    if (username) {
+      if (profile?.photo_base64) photos[username] = profile.photo_base64;
+      if (profile?.avatar_emoji) avatars[username] = profile.avatar_emoji;
+    }
+    return { photos, avatars };
+  }, [events, incoming, profile, username]);
+
   if (!authChecked || !fontsLoaded) {
     return (
       <View style={styles.container}>
@@ -3567,6 +3600,7 @@ export default function App() {
   }
 
   return (
+    <PeopleContext.Provider value={peopleLooks}>
     <View style={styles.container}>
       <StatusBar style="auto" />
       {activeTab === 'calendar' ? (
@@ -3997,6 +4031,7 @@ export default function App() {
         </View>
       )}
     </View>
+    </PeopleContext.Provider>
   );
 }
 
