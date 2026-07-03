@@ -533,6 +533,15 @@ function buildHtml(
       });
     });
 
+    // Pending previews are drawn last (above), so their dashed amber line
+    // would otherwise bury the CONFIRMED green route underneath it — the ride
+    // that's actually happening should read on top. Lift every confirmed
+    // carpool line back to the front now that the pending ones are down.
+    D.carpools.forEach(function (cp) {
+      const g = groups[cp.driver.id];
+      if (g && g.line) g.line.bringToFront();
+    });
+
     // A driver's live position while en route (updated by RN without a full
     // page reload — see window.setLiveDriver, called from syncWebView).
     let liveMarker = null;

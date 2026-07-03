@@ -621,17 +621,6 @@ export function AddTripForm({
   // state, even though only the search path can call setEditingHome itself.
   useEffect(() => { setEditingHome(false); }, [pendingHome?.lat, pendingHome?.lng]);
 
-  if (placing) {
-    return (
-      <View style={styles.placingBar}>
-        <Text style={styles.placingText}>🏠 Tap the map to set your home</Text>
-        <Pressable onPress={onTogglePlacing} hitSlop={10}>
-          <Text style={styles.placingCancel}>Cancel</Text>
-        </Pressable>
-      </View>
-    );
-  }
-
   function pickHome(r: GeocodeResult) {
     const label = r.label.split(',').slice(0, 2).join(',').trim();
     onPickLocation(r.lat, r.lng, label);
@@ -853,6 +842,22 @@ export function AddTripForm({
       .finally(() => { if (alive) setInviteRoutePreviewLoading(false); });
     return () => { alive = false; };
   }, [reviewing, locked, prefill, owner, pendingHome?.lat, pendingHome?.lng, seats, shareOk]);
+
+  // Place-mode takes over the whole sheet with a "tap the map" bar. This
+  // early return MUST sit below every hook above — it used to be up near the
+  // top, so entering place mode skipped the hooks declared after it and React
+  // crashed with "Rendered fewer hooks than expected" the moment you tapped
+  // "change home address."
+  if (placing) {
+    return (
+      <View style={styles.placingBar}>
+        <Text style={styles.placingText}>🏠 Tap the map to set your home</Text>
+        <Pressable onPress={onTogglePlacing} hitSlop={10}>
+          <Text style={styles.placingCancel}>Cancel</Text>
+        </Pressable>
+      </View>
+    );
+  }
 
   // Redeeming a code, and the real combined route came back genuinely
   // infeasible (not merely still loading, and not a network error that left

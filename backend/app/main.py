@@ -162,14 +162,6 @@ def _fmt_hhmm(dt: datetime) -> str:
     return f"{h}:{dt.minute:02d} {ap}"
 
 
-# A chat message body the client recognizes and renders as a tappable "View
-# event" card (like an iMessage location-share preview) instead of plain
-# text — the event it links to is resolved client-side, from whichever of
-# the THIS thread's two events belongs to the reader (see `ChatSummary.event_id`
-# / the `eventId` already threaded into the chat UI), so the same shared
-# message body works correctly for both parties without encoding an id here.
-EVENT_CARD_TEXT = "📋 Tap to view your event details"
-
 app = FastAPI(
     title="Carpool Matching API",
     version="0.1.0",
@@ -334,6 +326,11 @@ class ContactOut(BaseModel):
     rating_count: int = 0
     home_lat: float | None = None     # so the viewer can see roughly how far away they are
     home_lng: float | None = None
+    # The member's real home address text (what they typed/picked), so a
+    # confirmed car-mate — especially the DRIVER — can actually read where to
+    # pick them up. The Trip's own origin.label is always the generic "Home"
+    # placeholder server-side; this comes straight from their profile.
+    home_label: str | None = None
 
 
 def _contact_for_trip(trip_id: str) -> ContactOut | None:
@@ -355,6 +352,7 @@ def _contact_for_trip(trip_id: str) -> ContactOut | None:
         bio=prof["bio"], neighborhood=prof["neighborhood"],
         rating_avg=rating_avg, rating_count=rating_count,
         home_lat=prof["home_lat"], home_lng=prof["home_lng"],
+        home_label=prof["home_label"],
     )
 
 
@@ -1378,6 +1376,11 @@ class InvitePreview(BaseModel):
     # riders — keyed by trip id client-side. `Trip` itself carries no
     # photo/avatar, so without this the map fell back to a plain initial.
     contacts: list[ContactOut] = []
+    # How many seats are still free in the driver's car right now (total seats
+    # minus what already-accepted riders occupy). 0 means the car is full — the
+    # client blocks "Continue" at the preview screen rather than letting the
+    # redeemer fill out a whole form for a ride that can't seat anyone.
+    seats_available: int = 0
 
 
 @app.get("/invite/preview", response_model=InvitePreview)
@@ -1420,9 +1423,11 @@ def invite_preview(code: str, owner: str) -> InvitePreview:
     solo = _solo_route(normalized_trip) if preview_cp is None else None
     contact_ids = [target_id] + [r["rider_event_id"] for r in accepted_rows]
     contacts = [c for c in (_contact_for_trip(cid) for cid in contact_ids) if c is not None]
+    seats_available = max(0, normalized_trip.seats - sum(r.seats for r in accepted))
     return InvitePreview(
         driver_username=db.get_username(target_owner), trip=target_trip, days=days, is_private=is_private,
         preview_carpool=preview_cp, solo_route=solo, contacts=contacts,
+        seats_available=seats_available,
     )
 
 
@@ -1547,8 +1552,11 @@ def redeem_invite(body: RedeemInviteBody) -> RedeemInviteResponse:
     auto_accept = db.auto_accepts_invites(target_owner)
     if auto_accept:
         db.set_request_status(rid, target_owner, "accepted")
+        # One confirmation line only — the chat already has a persistent
+        # "View latest request" button at the top, so the extra tappable
+        # EVENT_CARD_TEXT message just doubled up every accept (see the
+        # chat-spam cleanup).
         db.add_message(rid, target_owner, "✅ Ride accepted!")
-        db.add_message(rid, target_owner, EVENT_CARD_TEXT)
         db.cancel_sibling_requests(rider_event_id, rid)
     return RedeemInviteResponse(
         request_id=rid, driver_event_id=driver_event_id, rider_event_id=rider_event_id, accepted=auto_accept,
@@ -1950,12 +1958,12 @@ def respond_request(request_id: str, req: RespondRequest) -> dict[str, bool]:
         raise HTTPException(404, "no such request for this driver")
     cancelled = 0
     if status == "accepted":
-        # A system message announcing the accept, so the chat has a record of
-        # the ride actually being confirmed (not just whatever was said
-        # before) — followed by a tappable "view event" card, same idea as
-        # an iMessage location-share preview.
+        # A single system line announcing the accept, so the chat has a record
+        # of the ride actually being confirmed. The redundant tappable
+        # EVENT_CARD_TEXT card that used to follow it was removed — the chat
+        # already carries a persistent "View latest request" button, so the
+        # extra message just flooded the thread on every accept.
         db.add_message(request_id, req.owner, "✅ Ride accepted!")
-        db.add_message(request_id, req.owner, EVENT_CARD_TEXT)
         # The rider got a ride — withdraw their other outstanding asks so two
         # drivers don't both hold a seat for them.
         r = db.get_request(request_id)

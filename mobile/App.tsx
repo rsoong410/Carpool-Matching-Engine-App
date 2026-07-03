@@ -24,6 +24,7 @@ import {
   Alert,
   Image,
   Keyboard,
+  Linking,
   Modal,
   Pressable,
   ScrollView,
@@ -137,6 +138,7 @@ function contactFromProfile(p: Profile, ownerId: string): ContactOut {
     rating_count: 0,
     home_lat: p.home_lat,
     home_lng: p.home_lng,
+    home_label: p.home_label,
   };
 }
 
@@ -158,6 +160,21 @@ function carLine(c: {
 /** "⭐ 4.8 (12)", or null if this person has no ratings yet (as a driver). */
 function ratingLine(c: { rating_avg: number | null; rating_count: number }): string | null {
   return c.rating_avg != null ? `⭐ ${c.rating_avg.toFixed(1)} (${c.rating_count})` : null;
+}
+
+/** Open a lat/lng (with an optional address label) in the device's default
+ * maps app — used so a driver can navigate to a rider's pickup with one tap.
+ * The `?q=lat,lng(Label)` / geo: forms are understood by both Google Maps
+ * and Apple Maps; we hand it to Linking and let the OS pick the app. */
+function openInMaps(lat: number, lng: number, label?: string | null) {
+  const q = `${lat},${lng}`;
+  const name = label ? encodeURIComponent(label) : '';
+  // A universal https maps URL resolves to whichever maps app the user has —
+  // more reliable across iOS/Android than a bare geo: scheme.
+  const url = `https://www.google.com/maps/search/?api=1&query=${q}${name ? `&query_place_id=${name}` : ''}`;
+  Linking.openURL(url).catch(() => {
+    Linking.openURL(`https://maps.google.com/?q=${q}`).catch(() => {});
+  });
 }
 
 /** Straight-line distance in miles between two lat/lng points (haversine) —
@@ -793,8 +810,24 @@ function CarMembers({
                 {!isMe && contactLine ? (
                   <Text style={styles.memberContact} numberOfLines={1}>{contactLine}</Text>
                 ) : null}
+                {/* Pickup address for a co-rider — the driver especially needs
+                    to know where to go. Trip.origin.label is always the
+                    generic "Home" server-side, so this comes from the
+                    member's contact card (their profile's real home). */}
+                {!isMe && !isDriver && c?.home_label ? (
+                  <Text style={styles.memberContact} numberOfLines={2}>🏠 {c.home_label}</Text>
+                ) : null}
               </View>
             </Pressable>
+            {!isMe && !isDriver && c?.home_lat != null && c?.home_lng != null && (
+              <Pressable
+                onPress={() => openInMaps(c.home_lat as number, c.home_lng as number, c.home_label)}
+                hitSlop={6}
+                style={{ marginRight: 10 }}
+              >
+                <Text style={styles.memberMap}>Directions ›</Text>
+              </Pressable>
+            )}
             {iAmDriver && !isDriver && myRequestId && onCancelRider && (
               <Pressable onPress={() => onCancelRider(myRequestId, m.family)} hitSlop={6} style={{ marginRight: 10 }}>
                 <Text style={styles.askCancel}>Remove</Text>
@@ -1745,10 +1778,18 @@ function RedeemInviteModal({
                     )}
                   </>
                 )}
-                <Text style={styles.invitePreviewHint}>
-                  Continuing creates a new rider event matching this trip exactly — you'll just add
-                  your home address. It's auto-confirmed, no waiting for an accept.
-                </Text>
+                {preview.seats_available <= 0 ? (
+                  <Text style={[styles.invitePreviewHint, { color: '#b91c1c' }]}>
+                    🚫 This car is full — every seat is already taken, so there's no room to join
+                    right now. Ask the driver, or find another ride.
+                  </Text>
+                ) : (
+                  <Text style={styles.invitePreviewHint}>
+                    {preview.seats_available} seat{preview.seats_available === 1 ? '' : 's'} left.
+                    Continuing creates a new rider event matching this trip exactly — you'll just add
+                    your home address. It's auto-confirmed, no waiting for an accept.
+                  </Text>
+                )}
               </View>
             );
           })()}
@@ -1759,10 +1800,10 @@ function RedeemInviteModal({
             </Pressable>
             <Pressable
               onPress={onContinue}
-              disabled={!preview}
-              style={[styles.reqBtn, styles.reqAccept, { flex: 1 }]}
+              disabled={!preview || preview.seats_available <= 0}
+              style={[styles.reqBtn, styles.reqAccept, { flex: 1 }, (!preview || preview.seats_available <= 0) && { opacity: 0.5 }]}
             >
-              <Text style={styles.reqAcceptText}>Continue</Text>
+              <Text style={styles.reqAcceptText}>{preview && preview.seats_available <= 0 ? 'Car full' : 'Continue'}</Text>
             </Pressable>
           </View>
         </View>
@@ -3142,7 +3183,15 @@ export default function App() {
       if (redeemCodeToUse && created.trip.role === 'rider') {
         const code = redeemCodeToUse;
         try {
+          // Redeeming auto-accepts server-side, but the event we just created
+          // (and appended) still reflects its PRE-redeem state — no carpool,
+          // "unconfirmed"/amber — until the next poll. That left the map amber
+          // for up to a full poll interval (~8-10s) even though the ride was
+          // already confirmed. Refresh immediately (under the busy overlay, so
+          // there's a visible "loading" beat instead of a stale amber map) so
+          // it flips to the green confirmed route right away.
           await redeemInvite(ownerId, code, created.id);
+          await withBusyOverlay(async () => { await refresh(ownerId); });
           setSuccessMessage('Ride accepted!');
         } catch (e) {
           // The rider event was created just to redeem this code (see the

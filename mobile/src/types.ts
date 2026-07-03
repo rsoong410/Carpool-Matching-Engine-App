@@ -212,6 +212,7 @@ export interface ContactOut {
   rating_count: number;
   home_lat: number | null;     // so the viewer can see roughly how far away they are
   home_lng: number | null;
+  home_label: string | null;   // real home address text — where to pick this member up
 }
 
 /** A user's account profile. */
@@ -289,6 +290,9 @@ export interface InvitePreview {
   // Contact cards (photo/avatar_emoji) for the driver + any already-accepted
   // riders shown on the preview map — Trip itself carries neither.
   contacts: ContactOut[];
+  // Free seats left in the driver's car right now (0 = full). The redeem
+  // modal blocks "Continue" when this is 0.
+  seats_available: number;
 }
 
 /** The REAL combined route/itinerary a redeemer would get by joining a
