@@ -595,7 +595,19 @@ function buildHtml(
     // Default view: zoom to the carpool routes (the action) when we have them,
     // otherwise to all markers. Excluding far, unmatched pins keeps the
     // matched cluster from being squashed into a corner.
+    //
+    // map.invalidateSize() first: this WebView gets a brand-new L.map()
+    // every time the underlying data changes (see the key={dataKey} remount
+    // below) - including the exact moment a ride flips from unconfirmed to
+    // confirmed, when the surrounding layout (new ETA/status lines) shifts
+    // too. If Leaflet measures the container's size before that layout pass
+    // has actually settled, it can compute a zero/stale size, fitBounds
+    // then has nothing sane to zoom to, and the map is left showing Leaflet's
+    // bare "no tiles requested yet" grey background - permanently, since
+    // nothing else ever re-measures it. invalidateSize() forces a fresh
+    // measurement right before we use it.
     function fitDefault() {
+      map.invalidateSize();
       const pts = routePoints.length > 1 ? routePoints : allPoints;
       if (pts.length > 1) map.fitBounds(pts, { padding: fitPad() });
       else if (pts.length === 1) map.setView(pts[0], 15);
@@ -618,6 +630,12 @@ function buildHtml(
 
     fitDefault();
     window.recenter = fitDefault; // re-fit to current content, called from RN
+    // Re-run once more shortly after the page first paints, in case THIS
+    // initial fitDefault() above still landed before the container's layout
+    // had settled (the same race explained above, just at first load instead
+    // of a later remount) — cheap, idempotent, and the only reliable fix
+    // short of the RN side polling layout events.
+    setTimeout(fitDefault, 150);
     // Safety net for any other zoom change (manual +/- taps) that doesn't go
     // through fitDefault/highlightRoute directly.
     map.on('zoomend', placeTooltips);
@@ -803,7 +821,19 @@ export function CarpoolMap({
         style={styles.map}
         javaScriptEnabled
         domStorageEnabled
-        onLoadEnd={syncWebView}
+        onLoadEnd={() => {
+          syncWebView();
+          // Belt-and-suspenders alongside the in-page setTimeout(fitDefault, 150)
+          // in buildHtml: force one more re-fit shortly after the native
+          // WebView itself reports loaded, in case ITS layout (the actual
+          // pixel size RN gave this WebView) was still settling when the
+          // page's own JS ran fitDefault the first time — the grey-map bug
+          // this guards against only ever showed up right after a layout
+          // shift (e.g. accepting a ride adds new status text above the map).
+          setTimeout(() => {
+            ref.current?.injectJavaScript('window.recenter && window.recenter(); true;');
+          }, 200);
+        }}
         onMessage={(e) => {
           try {
             const msg = JSON.parse(e.nativeEvent.data);
