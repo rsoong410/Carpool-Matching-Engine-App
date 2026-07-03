@@ -306,6 +306,60 @@ def init_db() -> None:
                    PRIMARY KEY (group_id, owner)
                )"""
         )
+        # A group event's shared spine: one destination + shared outbound
+        # arrival deadline (and, if two_way, a shared return departure
+        # window) that every participant is trying to hit — but NOT a single
+        # Trip, since each participant brings their OWN origin/times/can-drive
+        # (see event_participants). `group_id` is nullable: an ad-hoc,
+        # code-shared group event needs no group at all (groups are optional).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS group_events (
+                   id                   TEXT PRIMARY KEY,
+                   group_id             TEXT,
+                   owner                TEXT NOT NULL,
+                   title                TEXT,
+                   dest_lat             REAL NOT NULL,
+                   dest_lng             REAL NOT NULL,
+                   dest_label           TEXT,
+                   days                 TEXT NOT NULL,   -- JSON weekday array, same convention as events.days
+                   two_way              INTEGER NOT NULL DEFAULT 0,
+                   out_arrival_earliest TEXT NOT NULL,
+                   out_arrival_latest   TEXT NOT NULL,
+                   ret_pickup_earliest  TEXT,             -- set only when two_way
+                   ret_pickup_latest    TEXT,
+                   invite_code          TEXT NOT NULL,
+                   created_at           TEXT NOT NULL
+               )"""
+        )
+        # One row per person who's joined a group event, carrying everything
+        # that USED to be pre-declared on a Trip (origin, seats, share_ok) plus
+        # what's new here: their own preferred windows for each leg, whether
+        # they CAN drive (+ capacity if so), and independent per-leg opt-in —
+        # the algorithm (phase 4) decides seat_role from this, it's never
+        # chosen up front.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS event_participants (
+                   id                   TEXT PRIMARY KEY,
+                   group_event_id       TEXT NOT NULL,
+                   owner                TEXT NOT NULL,
+                   origin_lat           REAL NOT NULL,
+                   origin_lng           REAL NOT NULL,
+                   origin_label         TEXT,
+                   out_pickup_earliest  TEXT,             -- set when join_outbound
+                   out_pickup_latest    TEXT,
+                   ret_arrival_earliest TEXT,              -- set when join_return
+                   ret_arrival_latest   TEXT,
+                   can_drive            INTEGER NOT NULL DEFAULT 0,
+                   prefers_to_drive     INTEGER NOT NULL DEFAULT 0,
+                   seats                INTEGER NOT NULL DEFAULT 1,
+                   share_ok             INTEGER NOT NULL DEFAULT 1,
+                   join_outbound        INTEGER NOT NULL DEFAULT 1,
+                   join_return          INTEGER NOT NULL DEFAULT 1,
+                   status               TEXT NOT NULL DEFAULT 'joined',  -- 'joined' | 'left'
+                   joined_at            TEXT NOT NULL,
+                   UNIQUE (group_event_id, owner)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1678,6 +1732,162 @@ def remove_group_member(group_id: str, owner: str) -> bool:
     try:
         cur = conn.execute(
             "DELETE FROM group_members WHERE group_id = ? AND owner = ?", (group_id, owner)
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# --- Group events + participants ---------------------------------------------
+# The shared spine (one destination + shared windows) plus one row per person
+# who's joined it — each participant brings their OWN origin/times/can-drive,
+# unlike a plain `events` row's single pre-declared Trip+role. See phase 4
+# (matcher-adjacent solver) for how a set of participants becomes an actual
+# driver + ordered riders; this layer is pure data + join/leave/opt-in.
+
+_PARTICIPANT_COLS = {
+    "origin_lat", "origin_lng", "origin_label",
+    "out_pickup_earliest", "out_pickup_latest",
+    "ret_arrival_earliest", "ret_arrival_latest",
+    "can_drive", "prefers_to_drive", "seats", "share_ok",
+    "join_outbound", "join_return",
+}
+
+
+def create_group_event(
+    owner: str, group_event_id: str, group_id: str | None, title: str | None,
+    dest_lat: float, dest_lng: float, dest_label: str | None, days: list[int],
+    two_way: bool, out_arrival_earliest: str, out_arrival_latest: str,
+    ret_pickup_earliest: str | None, ret_pickup_latest: str | None,
+    creator_participant: dict,
+) -> str:
+    """Create the event spine AND join its creator as the first participant
+    (their own origin/windows/can-drive come from `creator_participant`, same
+    shape `upsert_participant` takes — even the creator is just a
+    participant, nothing is pre-declared for them). Returns the invite code."""
+    conn = _connect()
+    try:
+        code = _new_invite_code(conn, table="group_events", column="invite_code")
+        now = datetime.now().isoformat()
+        conn.execute(
+            """INSERT INTO group_events
+               (id, group_id, owner, title, dest_lat, dest_lng, dest_label, days,
+                two_way, out_arrival_earliest, out_arrival_latest,
+                ret_pickup_earliest, ret_pickup_latest, invite_code, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (
+                group_event_id, group_id, owner, title, dest_lat, dest_lng, dest_label,
+                json.dumps(days), int(two_way), out_arrival_earliest, out_arrival_latest,
+                ret_pickup_earliest, ret_pickup_latest, code, now,
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    upsert_participant(group_event_id, owner, creator_participant)
+    return code
+
+
+def get_group_event(group_event_id: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM group_events WHERE id = ?", (group_event_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def get_group_event_by_invite_code(code: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM group_events WHERE invite_code = ?", (code,)).fetchone()
+    finally:
+        conn.close()
+
+
+def list_group_events_for_owner(owner: str) -> list[sqlite3.Row]:
+    """Every group event `owner` currently participates in ('joined' status),
+    most recently joined first."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            """SELECT ge.* FROM group_events ge
+               JOIN event_participants p ON p.group_event_id = ge.id
+               WHERE p.owner = ? AND p.status = 'joined'
+               ORDER BY p.joined_at DESC""",
+            (owner,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def upsert_participant(group_event_id: str, owner: str, fields: dict) -> str:
+    """Join (or update your own join of) a group event. A participant row is
+    unique per (group_event_id, owner) — re-joining after having left, or
+    calling this again to change your own times/can-drive, updates the SAME
+    row (and flips status back to 'joined') rather than creating a duplicate.
+    Returns the participant id."""
+    cols = [c for c in fields if c in _PARTICIPANT_COLS]
+    conn = _connect()
+    try:
+        existing = conn.execute(
+            "SELECT id FROM event_participants WHERE group_event_id = ? AND owner = ?",
+            (group_event_id, owner),
+        ).fetchone()
+        now = datetime.now().isoformat()
+        if existing is not None:
+            pid = existing["id"]
+            sets = ", ".join(f"{c}=?" for c in cols)
+            conn.execute(
+                f"UPDATE event_participants SET {sets}, status='joined' WHERE id=?",  # noqa: S608
+                (*[fields[c] for c in cols], pid),
+            )
+        else:
+            pid = uuid4().hex
+            all_cols = ["id", "group_event_id", "owner", "joined_at", *cols]
+            placeholders = ", ".join("?" for _ in all_cols)
+            conn.execute(
+                f"INSERT INTO event_participants ({', '.join(all_cols)}) VALUES ({placeholders})",  # noqa: S608
+                (pid, group_event_id, owner, now, *[fields[c] for c in cols]),
+            )
+        conn.commit()
+        return pid
+    finally:
+        conn.close()
+
+
+def get_participant(group_event_id: str, owner: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM event_participants WHERE group_event_id = ? AND owner = ?",
+            (group_event_id, owner),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def list_participants(group_event_id: str, status: str | None = None) -> list[sqlite3.Row]:
+    conn = _connect()
+    try:
+        if status is None:
+            return conn.execute(
+                "SELECT * FROM event_participants WHERE group_event_id = ? ORDER BY joined_at", (group_event_id,)
+            ).fetchall()
+        return conn.execute(
+            "SELECT * FROM event_participants WHERE group_event_id = ? AND status = ? ORDER BY joined_at",
+            (group_event_id, status),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def set_participant_status(group_event_id: str, owner: str, status: str) -> bool:
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE event_participants SET status = ? WHERE group_event_id = ? AND owner = ?",
+            (status, group_event_id, owner),
         )
         conn.commit()
         return cur.rowcount > 0

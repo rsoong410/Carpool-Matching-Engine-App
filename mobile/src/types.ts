@@ -350,3 +350,62 @@ export interface Group {
   invite_code: string;
   members: GroupMember[];
 }
+
+/** The client-supplied shape of `Participant` — no id/owner/username/status,
+ * those are server-assigned. Used for create/join/redeem/update-participation. */
+export interface ParticipantIn {
+  origin: Location;
+  out_pickup_earliest?: string | null;
+  out_pickup_latest?: string | null;
+  ret_arrival_earliest?: string | null;
+  ret_arrival_latest?: string | null;
+  can_drive?: boolean;
+  prefers_to_drive?: boolean;
+  seats?: number;
+  share_ok?: boolean;
+  join_outbound?: boolean;
+  join_return?: boolean;
+}
+
+/** What ONE person brings to a group event — never a pre-declared role,
+ * just their own constraints. The algorithm (not the person) decides who
+ * actually drives (see GroupEvent's doc comment). `out_pickup_*` is required
+ * to join the outbound leg, `ret_arrival_*` to join the return leg. */
+export interface Participant {
+  id: string;
+  owner: string;
+  username: string | null;
+  origin: Location;
+  out_pickup_earliest: string | null;
+  out_pickup_latest: string | null;
+  ret_arrival_earliest: string | null;
+  ret_arrival_latest: string | null;
+  can_drive: boolean;
+  prefers_to_drive: boolean;
+  seats: number;
+  share_ok: boolean;
+  join_outbound: boolean;
+  join_return: boolean;
+  status: 'joined' | 'left';
+}
+
+/** A shared trip to one destination that several people join, each with
+ * their OWN origin/times/can-drive (see Participant) — unlike a plain event,
+ * nobody declares "I'm a driver" or "I'm a rider" up front; an algorithm
+ * proposes who drives once enough people have joined. `group_id` is
+ * optional — an ad-hoc, code-shared group event needs no group at all. */
+export interface GroupEvent {
+  id: string;
+  group_id: string | null;
+  owner: string; // the creator's owner id
+  title: string | null;
+  destination: Location;
+  days: number[]; // [] = one-time, else weekday set (0=Sun..6=Sat)
+  two_way: boolean;
+  out_arrival_earliest: string;
+  out_arrival_latest: string;
+  ret_pickup_earliest: string | null; // set only when two_way
+  ret_pickup_latest: string | null;
+  invite_code: string;
+  participants: Participant[];
+}

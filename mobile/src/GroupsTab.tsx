@@ -9,7 +9,10 @@
 import { useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { Group } from './types';
+import { EditParticipationModal } from './EditParticipationModal';
+import { GroupEventDetail } from './GroupEventDetail';
+import { GroupEventForm } from './GroupEventForm';
+import { Group, GroupEvent } from './types';
 
 function GroupDetail({
   group,
@@ -92,6 +95,10 @@ export function GroupsTab({
   onCreate,
   onRedeem,
   onLeaveOrRemove,
+  groupEvents,
+  groupEventsLoading,
+  onGroupEventChanged,
+  onLeaveGroupEvent,
 }: {
   groups: Group[];
   loading: boolean;
@@ -99,6 +106,12 @@ export function GroupsTab({
   onCreate: (name: string) => Promise<void>;
   onRedeem: (code: string) => Promise<void>;
   onLeaveOrRemove: (groupId: string, memberOwner: string) => Promise<void>;
+  groupEvents: GroupEvent[];
+  groupEventsLoading: boolean;
+  // Created, joined, or edited — the parent refreshes its own list from the
+  // returned event (it's already the full up-to-date object).
+  onGroupEventChanged: (ge: GroupEvent) => void;
+  onLeaveGroupEvent: (groupEventId: string) => Promise<void>;
 }) {
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -110,6 +123,11 @@ export function GroupsTab({
   // a member is removed) instead of it freezing on the snapshot from when it
   // was opened.
   const liveViewing = viewing ? groups.find((g) => g.id === viewing.id) ?? null : null;
+
+  const [geForm, setGeForm] = useState<'create' | 'join' | null>(null);
+  const [viewingGe, setViewingGe] = useState<GroupEvent | null>(null);
+  const [editingGe, setEditingGe] = useState<GroupEvent | null>(null);
+  const liveViewingGe = viewingGe ? groupEvents.find((g) => g.id === viewingGe.id) ?? null : null;
 
   async function create() {
     const trimmed = name.trim();
@@ -144,52 +162,102 @@ export function GroupsTab({
   return (
     <View style={styles.screen}>
       <Text style={styles.title}>Groups</Text>
+      <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+        <View style={{ flexDirection: 'row', gap: 8 }}>
+          <Pressable onPress={() => setGeForm('create')} style={[styles.inviteBtn, { flex: 1 }]}>
+            <Text style={styles.inviteBtnText}>+ New group event</Text>
+          </Pressable>
+          <Pressable onPress={() => setGeForm('join')} style={[styles.inviteBtn, styles.inviteBtnOutline, { flex: 1 }]}>
+            <Text style={[styles.inviteBtnText, styles.inviteBtnOutlineText]}>Join with code</Text>
+          </Pressable>
+        </View>
+        <Text style={styles.sectionLabel}>
+          {groupEvents.length > 0 ? `${groupEvents.length} group event${groupEvents.length === 1 ? '' : 's'}` : 'Your group events'}
+        </Text>
+        {groupEventsLoading ? (
+          <ActivityIndicator style={{ marginTop: 12 }} />
+        ) : groupEvents.length === 0 ? (
+          <Text style={styles.empty}>None yet — create one or join with a code above.</Text>
+        ) : (
+          groupEvents.map((ge) => (
+            <Pressable key={ge.id} onPress={() => setViewingGe(ge)} style={styles.row}>
+              <Text style={styles.name} numberOfLines={1}>{ge.title || ge.destination.label || 'Group event'}</Text>
+              <Text style={styles.memberCount}>{ge.participants.length} joined ›</Text>
+            </Pressable>
+          ))
+        )}
 
-      <View style={styles.addRow}>
-        <TextInput
-          style={styles.addInput}
-          placeholder="New group name"
-          value={name}
-          onChangeText={setName}
+        <View style={styles.divider} />
+
+        <View style={styles.addRow}>
+          <TextInput
+            style={styles.addInput}
+            placeholder="New group name"
+            value={name}
+            onChangeText={setName}
+          />
+          <Pressable onPress={create} disabled={creating || name.trim().length < 2} style={[styles.addBtn, (creating || name.trim().length < 2) && { opacity: 0.5 }]}>
+            <Text style={styles.addBtnText}>{creating ? '…' : 'Create'}</Text>
+          </Pressable>
+        </View>
+
+        <Text style={styles.sectionLabel}>Have a group code?</Text>
+        <View style={styles.addRow}>
+          <TextInput
+            style={[styles.addInput, { textTransform: 'uppercase' }]}
+            placeholder="e.g. AB23CD"
+            value={addCode}
+            onChangeText={setAddCode}
+            autoCapitalize="characters"
+            autoCorrect={false}
+            maxLength={6}
+          />
+          <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
+            <Text style={styles.addBtnText}>{redeeming ? '…' : 'Join'}</Text>
+          </Pressable>
+        </View>
+        {error && <Text style={styles.error}>{error}</Text>}
+
+        <Text style={styles.sectionLabel}>{groups.length > 0 ? `${groups.length} group${groups.length === 1 ? '' : 's'}` : 'Your groups'}</Text>
+        {loading ? (
+          <ActivityIndicator style={{ marginTop: 12 }} />
+        ) : groups.length === 0 ? (
+          <Text style={styles.empty}>No groups yet — create one or join with a code above.</Text>
+        ) : (
+          groups.map((g) => (
+            <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.row}>
+              <Text style={styles.name} numberOfLines={1}>{g.name}</Text>
+              <Text style={styles.memberCount}>{g.members.length} member{g.members.length === 1 ? '' : 's'} ›</Text>
+            </Pressable>
+          ))
+        )}
+      </ScrollView>
+
+      {geForm && (
+        <GroupEventForm
+          owner={meId}
+          mode={geForm}
+          onClose={() => setGeForm(null)}
+          onDone={(ge) => { onGroupEventChanged(ge); setGeForm(null); }}
         />
-        <Pressable onPress={create} disabled={creating || name.trim().length < 2} style={[styles.addBtn, (creating || name.trim().length < 2) && { opacity: 0.5 }]}>
-          <Text style={styles.addBtnText}>{creating ? '…' : 'Create'}</Text>
-        </Pressable>
-      </View>
-
-      <Text style={styles.sectionLabel}>Have a code?</Text>
-      <View style={styles.addRow}>
-        <TextInput
-          style={[styles.addInput, { textTransform: 'uppercase' }]}
-          placeholder="e.g. AB23CD"
-          value={addCode}
-          onChangeText={setAddCode}
-          autoCapitalize="characters"
-          autoCorrect={false}
-          maxLength={6}
+      )}
+      {liveViewingGe && (
+        <GroupEventDetail
+          event={liveViewingGe}
+          meId={meId}
+          onClose={() => setViewingGe(null)}
+          onEditMine={() => setEditingGe(liveViewingGe)}
+          onLeave={async () => { await onLeaveGroupEvent(liveViewingGe.id); setViewingGe(null); }}
         />
-        <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
-          <Text style={styles.addBtnText}>{redeeming ? '…' : 'Join'}</Text>
-        </Pressable>
-      </View>
-      {error && <Text style={styles.error}>{error}</Text>}
-
-      <Text style={styles.sectionLabel}>{groups.length > 0 ? `${groups.length} group${groups.length === 1 ? '' : 's'}` : 'Your groups'}</Text>
-      {loading ? (
-        <ActivityIndicator style={{ marginTop: 20 }} />
-      ) : (
-        <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
-          {groups.length === 0 ? (
-            <Text style={styles.empty}>No groups yet — create one or join with a code above.</Text>
-          ) : (
-            groups.map((g) => (
-              <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.row}>
-                <Text style={styles.name} numberOfLines={1}>{g.name}</Text>
-                <Text style={styles.memberCount}>{g.members.length} member{g.members.length === 1 ? '' : 's'} ›</Text>
-              </Pressable>
-            ))
-          )}
-        </ScrollView>
+      )}
+      {editingGe && (
+        <EditParticipationModal
+          owner={meId}
+          event={editingGe}
+          mine={editingGe.participants.find((p) => p.owner === meId)!}
+          onClose={() => setEditingGe(null)}
+          onSaved={(ge) => { onGroupEventChanged(ge); setEditingGe(null); }}
+        />
       )}
 
       {liveViewing && (
@@ -219,6 +287,11 @@ const styles = StyleSheet.create({
   mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
   linkText: { fontSize: 14, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  inviteBtn: { backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
+  inviteBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  inviteBtnOutline: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#3B6FF0' },
+  inviteBtnOutlineText: { color: '#3B6FF0' },
+  divider: { height: 1, backgroundColor: '#e2e8f0', marginVertical: 20 },
   sectionLabel: {
     fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
     textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 20, marginBottom: 8,

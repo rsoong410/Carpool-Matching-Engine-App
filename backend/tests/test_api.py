@@ -285,6 +285,179 @@ def test_leaving_a_group_removes_membership_but_owner_can_remove_others():
     ).json()["removed"] is True
 
 
+def _participant(lat, lng, out=True, ret=False, two_way=False, can_drive=False, seats=1):
+    """A ParticipantIn body for the group-event tests. `out`/`ret` control
+    join_outbound/join_return; only include the windows a joined leg needs."""
+    d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    body = {
+        "origin": {"lat": lat, "lng": lng, "label": "Home"},
+        "can_drive": can_drive, "seats": seats, "join_outbound": out, "join_return": ret,
+    }
+    if out:
+        body["out_pickup_earliest"] = f"{d}T07:30:00"
+        body["out_pickup_latest"] = f"{d}T07:50:00"
+    if ret:
+        body["ret_arrival_earliest"] = f"{d}T15:30:00"
+        body["ret_arrival_latest"] = f"{d}T16:00:00"
+    return body
+
+
+def _group_event_body(owner_token, two_way=False, participant=None):
+    d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    body = {
+        "owner": owner_token, "destination": PARK, "days": [], "two_way": two_way,
+        "out_arrival_earliest": f"{d}T08:00:00", "out_arrival_latest": f"{d}T08:20:00",
+        "participant": participant or _participant(37.7560, -122.4290),
+    }
+    if two_way:
+        body["ret_pickup_earliest"] = f"{d}T15:00:00"
+        body["ret_pickup_latest"] = f"{d}T15:20:00"
+    return body
+
+
+def test_create_group_event_adds_creator_as_participant():
+    owner = client.post("/signup", json={"username": f"ge-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(owner["token"])).json()
+    assert ge["destination"]["label"] == PARK["label"]
+    assert len(ge["participants"]) == 1
+    assert ge["participants"][0]["owner"] == owner["token"]
+    assert ge["participants"][0]["can_drive"] is False
+    assert len(ge["invite_code"]) == 6
+
+    listed = client.get("/group-events", params={"owner": owner["token"]}).json()["group_events"]
+    assert any(g["id"] == ge["id"] for g in listed)
+
+
+def test_join_group_event_via_code():
+    owner = client.post("/signup", json={"username": f"ge-code-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(owner["token"])).json()
+
+    rider = client.post("/signup", json={"username": f"ge-code-r-{os.getpid()}", "password": "secret"}).json()
+    joined = client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275, can_drive=True, seats=3),
+    }).json()
+    assert len(joined["participants"]) == 2
+    riders_by_owner = {p["owner"]: p for p in joined["participants"]}
+    assert riders_by_owner[rider["token"]]["can_drive"] is True
+
+    assert client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": "ZZZZZZ", "participant": _participant(37.75, -122.42),
+    }).status_code == 404
+
+
+def test_join_group_event_via_group_membership_requires_membership():
+    owner = client.post("/signup", json={"username": f"ge-grp-o-{os.getpid()}", "password": "secret"}).json()
+    group = client.post("/groups", json={"owner": owner["token"], "name": "GE group"}).json()
+    ge = client.post("/group-events", json={**_group_event_body(owner["token"]), "group_id": group["id"]}).json()
+
+    outsider = client.post("/signup", json={"username": f"ge-grp-x-{os.getpid()}", "password": "secret"}).json()
+    assert client.post(f"/group-events/{ge['id']}/join", json={
+        "owner": outsider["token"], "participant": _participant(37.75, -122.42),
+    }).status_code == 403
+
+    member = client.post("/signup", json={"username": f"ge-grp-m-{os.getpid()}", "password": "secret"}).json()
+    client.post("/groups/redeem", json={"owner": member["token"], "code": group["invite_code"]})
+    joined = client.post(f"/group-events/{ge['id']}/join", json={
+        "owner": member["token"], "participant": _participant(37.7570, -122.4275),
+    }).json()
+    assert len(joined["participants"]) == 2
+
+
+def test_per_leg_opt_in_validation():
+    owner = client.post("/signup", json={"username": f"ge-leg-o-{os.getpid()}", "password": "secret"}).json()
+    # Two-way event requires a return pickup window at creation time.
+    d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    bad = {
+        "owner": owner["token"], "destination": PARK, "days": [], "two_way": True,
+        "out_arrival_earliest": f"{d}T08:00:00", "out_arrival_latest": f"{d}T08:20:00",
+        "participant": _participant(37.7560, -122.4290),
+    }
+    assert client.post("/group-events", json=bad).status_code == 422
+
+    ge = client.post("/group-events", json=_group_event_body(owner["token"], two_way=True)).json()
+    assert ge["ret_pickup_earliest"] is not None
+
+    # Joining the return leg on a one-way event is rejected.
+    oneway = client.post("/group-events", json=_group_event_body(owner["token"])).json()
+    rider = client.post("/signup", json={"username": f"ge-leg-r-{os.getpid()}", "password": "secret"}).json()
+    assert client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": oneway["invite_code"],
+        "participant": _participant(37.7570, -122.4275, out=False, ret=True),
+    }).status_code == 422
+
+    # Joining a leg without giving its window is rejected.
+    assert client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": oneway["invite_code"],
+        "participant": {"origin": {"lat": 37.75, "lng": -122.42}, "join_outbound": True, "join_return": False},
+    }).status_code == 422
+
+    # Only-the-return-leg join on the two-way event ("rides to school, not
+    # back" in reverse — this rider only wants the ride HOME) works fine.
+    only_return = client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275, out=False, ret=True, two_way=True),
+    }).json()
+    joined = next(p for p in only_return["participants"] if p["owner"] == rider["token"])
+    assert joined["join_outbound"] is False and joined["join_return"] is True
+
+
+def test_leaving_a_group_event_hides_it_from_the_list_but_can_rejoin():
+    owner = client.post("/signup", json={"username": f"ge-leave-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(owner["token"])).json()
+    rider = client.post("/signup", json={"username": f"ge-leave-r-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": ge["invite_code"], "participant": _participant(37.7570, -122.4275),
+    })
+
+    assert client.post(f"/group-events/{ge['id']}/leave", json={"owner": rider["token"]}).json()["left"] is True
+    assert not any(
+        g["id"] == ge["id"] for g in client.get("/group-events", params={"owner": rider["token"]}).json()["group_events"]
+    )
+    # Detail access is also gated on active participation.
+    assert client.get(f"/group-events/{ge['id']}", params={"owner": rider["token"]}).status_code == 404
+
+    # Rejoining reactivates the SAME participant row (not a duplicate).
+    rejoined = client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": ge["invite_code"], "participant": _participant(37.7570, -122.4275, can_drive=True),
+    }).json()
+    rider_rows = [p for p in rejoined["participants"] if p["owner"] == rider["token"]]
+    assert len(rider_rows) == 1
+    assert rider_rows[0]["can_drive"] is True
+
+
+def test_patch_participation_after_leaving_does_not_silently_rejoin():
+    """PATCH .../participation is for editing an ACTIVE join — it must not
+    become a side-door back into an event someone explicitly left. Rejoining
+    requires the explicit /join or /redeem call, same as joining fresh."""
+    owner = client.post("/signup", json={"username": f"ge-nosneak-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(owner["token"])).json()
+    rider = client.post("/signup", json={"username": f"ge-nosneak-r-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": rider["token"], "code": ge["invite_code"], "participant": _participant(37.7570, -122.4275),
+    })
+    client.post(f"/group-events/{ge['id']}/leave", json={"owner": rider["token"]})
+
+    assert client.patch(f"/group-events/{ge['id']}/participation", json={
+        "owner": rider["token"], "participant": _participant(37.7570, -122.4275, can_drive=True),
+    }).status_code == 404
+
+
+def test_update_participation_changes_own_join_but_requires_having_joined():
+    owner = client.post("/signup", json={"username": f"ge-upd-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(owner["token"])).json()
+    stranger = client.post("/signup", json={"username": f"ge-upd-s-{os.getpid()}", "password": "secret"}).json()
+    assert client.patch(f"/group-events/{ge['id']}/participation", json={
+        "owner": stranger["token"], "participant": _participant(37.75, -122.42),
+    }).status_code == 404
+
+    updated = client.patch(f"/group-events/{ge['id']}/participation", json={
+        "owner": owner["token"], "participant": _participant(37.7560, -122.4290, can_drive=True, seats=4),
+    }).json()
+    mine = next(p for p in updated["participants"] if p["owner"] == owner["token"])
+    assert mine["can_drive"] is True and mine["seats"] == 4
+
+
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():
     """A hard DELETE of the `users` row would orphan `get_username` lookups for
     any chat thread the chat-persistence cleanup deliberately kept around,

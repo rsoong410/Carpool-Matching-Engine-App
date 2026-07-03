@@ -20,13 +20,14 @@ Endpoints:
 
 from __future__ import annotations
 
+import json
 import os
 from datetime import datetime, timedelta
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from app import db
 from app.geocoding import GeocodingError, NominatimGeocoder
@@ -570,6 +571,236 @@ def remove_group_member(group_id: str, member_owner: str, owner: str) -> dict[st
     if member_owner != owner and row["owner"] != owner:
         raise HTTPException(403, "only the group owner can remove another member")
     return {"removed": db.remove_group_member(group_id, member_owner)}
+
+
+# --- Group events + participants ------------------------------------------
+# The shared spine (one destination + shared windows) plus one row per person
+# who's joined it. Unlike a plain event's single pre-declared Trip+role, NO
+# participant declares "I'm a driver" or "I'm a rider" here — each just
+# submits their own origin, preferred windows, and whether they COULD drive.
+# Deciding who actually drives is phase 4 (a solver reusing matcher.py's
+# feasibility math); this layer is pure data: create/join/leave/opt-in.
+
+class ParticipantIn(BaseModel):
+    """What one person brings to a group event — never a pre-declared role,
+    just their own constraints. `out_pickup_*` is required to join the
+    outbound leg, `ret_arrival_*` to join the return leg (validated against
+    the event's `two_way` + this body's own join flags in the endpoints
+    below, not here, so the error message can name the specific problem)."""
+
+    origin: Location
+    out_pickup_earliest: datetime | None = None
+    out_pickup_latest: datetime | None = None
+    ret_arrival_earliest: datetime | None = None
+    ret_arrival_latest: datetime | None = None
+    can_drive: bool = False
+    prefers_to_drive: bool = False
+    seats: int = Field(1, ge=1)
+    share_ok: bool = True
+    join_outbound: bool = True
+    join_return: bool = True
+
+
+class ParticipantOut(BaseModel):
+    id: str
+    owner: str
+    username: str | None = None
+    origin: Location
+    out_pickup_earliest: datetime | None = None
+    out_pickup_latest: datetime | None = None
+    ret_arrival_earliest: datetime | None = None
+    ret_arrival_latest: datetime | None = None
+    can_drive: bool
+    prefers_to_drive: bool
+    seats: int
+    share_ok: bool
+    join_outbound: bool
+    join_return: bool
+    status: str  # 'joined' | 'left'
+
+
+class GroupEventOut(BaseModel):
+    id: str
+    group_id: str | None = None
+    owner: str  # the creator's owner id
+    title: str | None = None
+    destination: Location
+    days: list[int]
+    two_way: bool
+    out_arrival_earliest: datetime
+    out_arrival_latest: datetime
+    ret_pickup_earliest: datetime | None = None  # set only when two_way
+    ret_pickup_latest: datetime | None = None
+    invite_code: str
+    participants: list[ParticipantOut] = []
+
+
+class GroupEventsResponse(BaseModel):
+    group_events: list[GroupEventOut]
+
+
+def _participant_out(row) -> ParticipantOut:
+    return ParticipantOut(
+        id=row["id"], owner=row["owner"], username=db.get_username(row["owner"]),
+        origin=Location(lat=row["origin_lat"], lng=row["origin_lng"], label=row["origin_label"] or ""),
+        out_pickup_earliest=row["out_pickup_earliest"], out_pickup_latest=row["out_pickup_latest"],
+        ret_arrival_earliest=row["ret_arrival_earliest"], ret_arrival_latest=row["ret_arrival_latest"],
+        can_drive=bool(row["can_drive"]), prefers_to_drive=bool(row["prefers_to_drive"]),
+        seats=row["seats"], share_ok=bool(row["share_ok"]),
+        join_outbound=bool(row["join_outbound"]), join_return=bool(row["join_return"]),
+        status=row["status"],
+    )
+
+
+def _group_event_out(row) -> GroupEventOut:
+    return GroupEventOut(
+        id=row["id"], group_id=row["group_id"], owner=row["owner"], title=row["title"],
+        destination=Location(lat=row["dest_lat"], lng=row["dest_lng"], label=row["dest_label"] or ""),
+        days=json.loads(row["days"]), two_way=bool(row["two_way"]),
+        out_arrival_earliest=row["out_arrival_earliest"], out_arrival_latest=row["out_arrival_latest"],
+        ret_pickup_earliest=row["ret_pickup_earliest"], ret_pickup_latest=row["ret_pickup_latest"],
+        invite_code=row["invite_code"],
+        participants=[_participant_out(p) for p in db.list_participants(row["id"])],
+    )
+
+
+def _validate_participant(body: ParticipantIn, two_way: bool) -> None:
+    """The cross-field checks a bare Pydantic model can't express on its
+    own: each leg you join needs its own window, and you can't join a return
+    leg the event itself doesn't have."""
+    if not body.join_outbound and not body.join_return:
+        raise HTTPException(422, "join at least one of outbound or return")
+    if body.join_outbound and (body.out_pickup_earliest is None or body.out_pickup_latest is None):
+        raise HTTPException(422, "out_pickup_earliest/latest are required to join the outbound leg")
+    if body.join_return:
+        if not two_way:
+            raise HTTPException(422, "this event has no return leg to join")
+        if body.ret_arrival_earliest is None or body.ret_arrival_latest is None:
+            raise HTTPException(422, "ret_arrival_earliest/latest are required to join the return leg")
+
+
+def _participant_fields(body: ParticipantIn) -> dict:
+    return {
+        "origin_lat": body.origin.lat, "origin_lng": body.origin.lng, "origin_label": body.origin.label,
+        "out_pickup_earliest": body.out_pickup_earliest.isoformat() if body.out_pickup_earliest else None,
+        "out_pickup_latest": body.out_pickup_latest.isoformat() if body.out_pickup_latest else None,
+        "ret_arrival_earliest": body.ret_arrival_earliest.isoformat() if body.ret_arrival_earliest else None,
+        "ret_arrival_latest": body.ret_arrival_latest.isoformat() if body.ret_arrival_latest else None,
+        "can_drive": int(body.can_drive), "prefers_to_drive": int(body.prefers_to_drive),
+        "seats": body.seats, "share_ok": int(body.share_ok),
+        "join_outbound": int(body.join_outbound), "join_return": int(body.join_return),
+    }
+
+
+class CreateGroupEventBody(BaseModel):
+    owner: str
+    group_id: str | None = None
+    title: str | None = None
+    destination: Location
+    days: list[int] = []
+    two_way: bool = False
+    out_arrival_earliest: datetime
+    out_arrival_latest: datetime
+    ret_pickup_earliest: datetime | None = None
+    ret_pickup_latest: datetime | None = None
+    participant: ParticipantIn  # the creator's own origin/times/can-drive
+
+
+@app.post("/group-events", response_model=GroupEventOut)
+def create_group_event(body: CreateGroupEventBody) -> GroupEventOut:
+    if body.group_id is not None and not db.is_group_member(body.group_id, body.owner):
+        raise HTTPException(403, "you must be a member of this group to post an event to it")
+    if body.two_way and (body.ret_pickup_earliest is None or body.ret_pickup_latest is None):
+        raise HTTPException(422, "ret_pickup_earliest/latest are required for a two-way event")
+    _validate_participant(body.participant, body.two_way)
+    group_event_id = uuid4().hex
+    db.create_group_event(
+        body.owner, group_event_id, body.group_id, body.title,
+        body.destination.lat, body.destination.lng, body.destination.label, body.days,
+        body.two_way, body.out_arrival_earliest.isoformat(), body.out_arrival_latest.isoformat(),
+        body.ret_pickup_earliest.isoformat() if body.ret_pickup_earliest else None,
+        body.ret_pickup_latest.isoformat() if body.ret_pickup_latest else None,
+        _participant_fields(body.participant),
+    )
+    return _group_event_out(db.get_group_event(group_event_id))
+
+
+@app.get("/group-events", response_model=GroupEventsResponse)
+def list_group_events(owner: str) -> GroupEventsResponse:
+    return GroupEventsResponse(group_events=[_group_event_out(g) for g in db.list_group_events_for_owner(owner)])
+
+
+@app.get("/group-events/{group_event_id}", response_model=GroupEventOut)
+def get_group_event(group_event_id: str, owner: str) -> GroupEventOut:
+    row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, owner)
+    if row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    return _group_event_out(row)
+
+
+class RedeemGroupEventBody(BaseModel):
+    owner: str
+    code: str
+    participant: ParticipantIn
+
+
+@app.post("/group-events/redeem", response_model=GroupEventOut)
+def redeem_group_event(body: RedeemGroupEventBody) -> GroupEventOut:
+    """Join a group event via its invite code — same idea as /invite/redeem,
+    but this joins as a PARTICIPANT (own origin/times/can-drive), not a rider
+    accepting a driver's pre-declared car."""
+    row = db.get_group_event_by_invite_code(body.code.strip().upper())
+    if row is None:
+        raise HTTPException(404, "invalid invite code")
+    _validate_participant(body.participant, bool(row["two_way"]))
+    db.upsert_participant(row["id"], body.owner, _participant_fields(body.participant))
+    return _group_event_out(row)
+
+
+class JoinGroupEventBody(BaseModel):
+    owner: str
+    participant: ParticipantIn
+
+
+@app.post("/group-events/{group_event_id}/join", response_model=GroupEventOut)
+def join_group_event(group_event_id: str, body: JoinGroupEventBody) -> GroupEventOut:
+    """Join a group event you can already see because you're a member of its
+    group — no code needed, membership IS the authorization."""
+    row = db.get_group_event(group_event_id)
+    if row is None:
+        raise HTTPException(404, "no such group event")
+    if row["group_id"] is None or not db.is_group_member(row["group_id"], body.owner):
+        raise HTTPException(403, "you must be a member of this event's group to join it")
+    _validate_participant(body.participant, bool(row["two_way"]))
+    db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
+    return _group_event_out(row)
+
+
+@app.patch("/group-events/{group_event_id}/participation", response_model=GroupEventOut)
+def update_participation(group_event_id: str, body: JoinGroupEventBody) -> GroupEventOut:
+    """Change your OWN join — different windows, can_drive, seats, or which
+    leg(s) you're in. Rejects anyone not an ACTIVE participant (use join/
+    redeem first) — otherwise this would silently reactivate someone who
+    explicitly left as a side effect of what looks like a plain edit."""
+    row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, body.owner)
+    if row is None:
+        raise HTTPException(404, "no such group event")
+    if participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "you haven't joined this event yet")
+    _validate_participant(body.participant, bool(row["two_way"]))
+    db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
+    return _group_event_out(row)
+
+
+class LeaveGroupEventBody(BaseModel):
+    owner: str
+
+
+@app.post("/group-events/{group_event_id}/leave")
+def leave_group_event(group_event_id: str, body: LeaveGroupEventBody) -> dict[str, bool]:
+    return {"left": db.set_participant_status(group_event_id, body.owner, "left")}
 
 
 @app.get("/geocode", response_model=GeocodeResponse)

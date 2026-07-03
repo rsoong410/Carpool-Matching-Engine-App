@@ -22,11 +22,14 @@ import {
   FindMatchResponse,
   Friend,
   Group,
+  GroupEvent,
   InvitePreview,
   InviteRoutePreview,
+  Location,
   MatchResponse,
   Message,
   MultiPreview,
+  ParticipantIn,
   Profile,
   RedeemInviteResult,
   RequestOut,
@@ -224,6 +227,75 @@ export async function removeGroupMember(owner: string, groupId: string, memberOw
   );
   if (!res.ok) throw new Error(`That didn't work (${res.status})`);
 }
+
+// --- group events --------------------------------------------------------
+export interface CreateGroupEventInput {
+  owner: string;
+  group_id?: string | null;
+  title?: string | null;
+  destination: Location;
+  days: number[];
+  two_way: boolean;
+  out_arrival_earliest: string;
+  out_arrival_latest: string;
+  ret_pickup_earliest?: string | null;
+  ret_pickup_latest?: string | null;
+  participant: ParticipantIn;
+}
+
+async function postJson<T>(path: string, body: unknown): Promise<T> {
+  const res = await fetch(`${BASE_URL}${path}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`That didn't work (${res.status}): ${detail}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const createGroupEvent = (body: CreateGroupEventInput) =>
+  postJson<GroupEvent>('/group-events', body);
+
+export async function listGroupEvents(owner: string): Promise<GroupEvent[]> {
+  const res = await fetch(`${BASE_URL}/group-events?owner=${encodeURIComponent(owner)}`);
+  if (!res.ok) throw new Error(`Loading group events failed (${res.status})`);
+  return ((await res.json()) as { group_events: GroupEvent[] }).group_events;
+}
+
+export async function getGroupEvent(owner: string, groupEventId: string): Promise<GroupEvent> {
+  const res = await fetch(
+    `${BASE_URL}/group-events/${encodeURIComponent(groupEventId)}?owner=${encodeURIComponent(owner)}`,
+  );
+  if (!res.ok) throw new Error(`Loading that event failed (${res.status})`);
+  return (await res.json()) as GroupEvent;
+}
+
+export const redeemGroupEvent = (owner: string, code: string, participant: ParticipantIn) =>
+  postJson<GroupEvent>('/group-events/redeem', { owner, code, participant });
+
+export const joinGroupEvent = (owner: string, groupEventId: string, participant: ParticipantIn) =>
+  postJson<GroupEvent>(`/group-events/${encodeURIComponent(groupEventId)}/join`, { owner, participant });
+
+export async function updateParticipation(
+  owner: string, groupEventId: string, participant: ParticipantIn,
+): Promise<GroupEvent> {
+  const res = await fetch(`${BASE_URL}/group-events/${encodeURIComponent(groupEventId)}/participation`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner, participant }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Saving your changes failed (${res.status}): ${detail}`);
+  }
+  return (await res.json()) as GroupEvent;
+}
+
+export const leaveGroupEvent = (owner: string, groupEventId: string) =>
+  postJson<{ left: boolean }>(`/group-events/${encodeURIComponent(groupEventId)}/leave`, { owner });
 
 // --- persistent events -----------------------------------------------------
 /** All my saved events (each with its current match). */

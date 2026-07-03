@@ -56,8 +56,10 @@ import {
   getRiderCandidates,
   incomingRequests,
   inviteFriend,
+  leaveGroupEvent,
   listEvents,
   listFriends,
+  listGroupEvents,
   listGroups,
   postLocation,
   previewInvite,
@@ -109,6 +111,7 @@ import {
   EventOut,
   Friend,
   Group,
+  GroupEvent,
   InvitePreview,
   MultiPreview,
   OutgoingRequest,
@@ -2690,6 +2693,8 @@ export default function App() {
   const [friendsLoading, setFriendsLoading] = useState(false);
   const [groups, setGroups] = useState<Group[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupEvents, setGroupEvents] = useState<GroupEvent[]>([]);
+  const [groupEventsLoading, setGroupEventsLoading] = useState(false);
 
   // The people picker — a rider choosing a driver, or a driver inviting a rider.
   const [picking, setPicking] = useState<EventOut | null>(null);
@@ -3005,6 +3010,37 @@ export default function App() {
     await loadGroups(ownerId);
   }
 
+  // Group events: same load-at-login pattern as Groups/Friends. Create/join/
+  // edit calls already return the full up-to-date event, so those just splice
+  // it into local state directly instead of a full reload.
+  async function loadGroupEvents(owner: string) {
+    setGroupEventsLoading(true);
+    try {
+      setGroupEvents(await listGroupEvents(owner));
+    } catch {
+      /* offline — keep showing whatever we already had */
+    } finally {
+      setGroupEventsLoading(false);
+    }
+  }
+  useEffect(() => {
+    if (token) loadGroupEvents(token);
+  }, [token]);
+  function upsertGroupEvent(ge: GroupEvent) {
+    setGroupEvents((cur) => {
+      const idx = cur.findIndex((g) => g.id === ge.id);
+      if (idx === -1) return [ge, ...cur];
+      const next = [...cur];
+      next[idx] = ge;
+      return next;
+    });
+  }
+  async function doLeaveGroupEvent(groupEventId: string): Promise<void> {
+    if (!ownerId) return;
+    await leaveGroupEvent(ownerId, groupEventId);
+    setGroupEvents((cur) => cur.filter((g) => g.id !== groupEventId));
+  }
+
   // A phone number is the one REQUIRED field — carpool partners need a way to
   // reach you. `null` while we haven't loaded the profile yet (don't block).
   const profileComplete = profile ? !!profile.phone?.trim() : null;
@@ -3059,6 +3095,7 @@ export default function App() {
     setPlacing(false);
     setFriends([]);
     setGroups([]);
+    setGroupEvents([]);
   }
 
   /** Permanently delete the account (already confirmed in ProfileScreen),
@@ -3751,6 +3788,10 @@ export default function App() {
           onCreate={doCreateGroup}
           onRedeem={doRedeemGroup}
           onLeaveOrRemove={doLeaveOrRemoveGroupMember}
+          groupEvents={groupEvents}
+          groupEventsLoading={groupEventsLoading}
+          onGroupEventChanged={upsertGroupEvent}
+          onLeaveGroupEvent={doLeaveGroupEvent}
         />
       ) : (
       <>
