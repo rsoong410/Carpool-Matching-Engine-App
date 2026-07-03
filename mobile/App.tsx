@@ -882,6 +882,7 @@ interface PreviewMember {
   riderEventId: string;
   username: string;
   status: 'pending' | 'accepted';
+  requestId: string | null; // pending members: their request, so Accept/Decline can act on it
 }
 
 /** A driver's combined-route preview for several pending/accepted riders at
@@ -900,6 +901,8 @@ function MultiRiderPreview({
   avatarsById,
   onRefresh,
   onDone,
+  onRespond,
+  respondingId = null,
 }: {
   owner: string;
   driverEventId: string;
@@ -915,6 +918,11 @@ function MultiRiderPreview({
   showRoutePreview?: boolean;
   onRefresh: () => void;  // a saved reorder changed the confirmed itinerary
   onDone: () => void;     // saved successfully — close out of this event
+  // Decide a pending member's request right here — the combined preview is
+  // where the driver is already looking at what accepting would mean, so
+  // Accept/Decline live under it instead of only behind the status box.
+  onRespond?: (requestId: string, decision: 'accept' | 'decline') => void;
+  respondingId?: string | null;
 }) {
   const [order, setOrder] = useState<string[]>(members.map((m) => m.riderEventId));
   // The last order the caller's data actually reflects (i.e. what's really
@@ -1014,13 +1022,22 @@ function MultiRiderPreview({
   // up unconditionally the instant everyone was accepted, even with nothing
   // to save.
   const orderChanged = order.length !== savedOrder.length || order.some((id, i) => id !== savedOrder[i]);
+  const pendingMembers = order
+    .map((id) => byRiderEventId.get(id))
+    .filter((m): m is PreviewMember => !!m && m.status === 'pending');
+  const hasPending = pendingMembers.length > 0;
   return (
     <View style={{ marginTop: 16 }}>
       <Text style={styles.sectionTitle}>
-        {canReorder
-          ? `Itinerary (${order.length} riders)`
-          : allAccepted ? 'Who’s in this car' : 'If you accept'}
+        {hasPending
+          ? `If you accept ${pendingMembers.map((m) => m.username).join(' and ')}`
+          : canReorder ? `Itinerary (${order.length} riders)` : 'Who’s in this car'}
       </Text>
+      {hasPending && (
+        <Text style={styles.previewHint}>
+          This combined route only happens if you accept — nothing's confirmed yet.
+        </Text>
+      )}
       {/* Keep showing the PREVIOUS preview (map/timeline/button) while a new
           one loads, just dimmed — collapsing it down to a bare spinner on
           every single reorder tap made the content above shrink and
@@ -1039,9 +1056,9 @@ function MultiRiderPreview({
         <View style={state === 'loading' ? { opacity: 0.5 } : undefined}>
           {showRoutePreview && (
             <>
-              <Text style={styles.previewEta}>
+              <Text style={[styles.previewEta, hasPending && { color: '#b45309' }]}>
                 {preview.carpool.estimated_arrival
-                  ? `Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
+                  ? `${hasPending ? 'If accepted: ' : ''}Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
                   : ''}
                 {preview.carpool.total_detour_minutes != null
                   ? ` · +${Math.round(preview.carpool.total_detour_minutes)} min detour`
@@ -1050,7 +1067,8 @@ function MultiRiderPreview({
               <View style={styles.previewMap}>
                 <CarpoolMap
                   trips={[preview.carpool.driver, ...preview.carpool.riders]}
-                  carpools={[preview.carpool]}
+                  carpools={hasPending ? [] : [preview.carpool]}
+                  unconfirmedCarpools={hasPending ? [preview.carpool] : []}
                   meId={meId}
                   selectedId={null}
                   onSelect={() => {}}
@@ -1063,8 +1081,28 @@ function MultiRiderPreview({
           )}
           <Timeline
             timeline={preview.carpool.timeline}
+            color={hasPending ? '#b45309' : undefined}
             reorder={canReorder ? { count: order.length, onMove: move } : undefined}
           />
+          {onRespond && pendingMembers.map((m) => m.requestId && (
+            <View key={m.requestId} style={styles.askRow}>
+              <Text style={styles.askName} numberOfLines={1}>⏳ {m.username} (pending)</Text>
+              <Pressable
+                onPress={() => onRespond(m.requestId!, 'decline')}
+                disabled={respondingId === m.requestId}
+                style={[styles.reqBtn, styles.reqDecline, respondingId === m.requestId && { opacity: 0.5 }]}
+              >
+                <Text style={styles.reqDeclineText}>Decline</Text>
+              </Pressable>
+              <Pressable
+                onPress={() => onRespond(m.requestId!, 'accept')}
+                disabled={respondingId === m.requestId}
+                style={[styles.reqBtn, styles.reqAccept, respondingId === m.requestId && { opacity: 0.5 }]}
+              >
+                <Text style={styles.reqAcceptText}>Accept</Text>
+              </Pressable>
+            </View>
+          ))}
           {allAccepted && orderChanged && (
             <Pressable
               onPress={confirmSave}
@@ -1946,6 +1984,7 @@ function DetailModal({
                 onEdit={() => onEdit(detail.event)}
                 onOpenRequest={onOpenRequest}
                 onRespondInvite={onRespond}
+                respondingId={respondingId}
                 viewerHome={viewerHome}
                 myPhoto={myPhoto}
                 myAvatar={myAvatar}
@@ -2036,6 +2075,7 @@ function EventDetailBody({
   onEdit,
   onOpenRequest,
   onRespondInvite,
+  respondingId = null,
   onRefresh,
   onDone,
   viewerHome = null,
@@ -2056,7 +2096,11 @@ function EventDetailBody({
   onInvite: () => void;
   onEdit: () => void;
   onOpenRequest: (request: RequestOut) => void; // driver: view a specific pending request's own detail
-  onRespondInvite: (requestId: string, decision: 'accept' | 'decline') => void; // rider: decide a driver's invite
+  // Decide ANY request touching this event — a rider deciding a driver's
+  // invite, or a driver deciding a rider's ask (both go through the same
+  // respond endpoint; the name predates the second use).
+  onRespondInvite: (requestId: string, decision: 'accept' | 'decline') => void;
+  respondingId?: string | null;
   onRefresh: () => void;
   onDone: () => void; // a save+confirm action finished — close out of this event
   viewerHome?: { lat: number; lng: number; label?: string } | null;
@@ -2156,13 +2200,16 @@ function EventDetailBody({
   const acceptedRiderIds = new Set(cp?.riders.map((r) => r.id) ?? []);
   const previewMembers: PreviewMember[] = isDriver
     ? [
-        ...(cp?.riders.map((r) => ({ riderEventId: r.id, username: r.family, status: 'accepted' as const })) ?? []),
+        ...(cp?.riders.map((r) => ({
+          riderEventId: r.id, username: r.family, status: 'accepted' as const, requestId: null,
+        })) ?? []),
         ...pendingRequests
           .filter((r) => !acceptedRiderIds.has(r.rider_event_id))
           .map((r) => ({
             riderEventId: r.rider_event_id,
             username: r.counterpart_username ?? 'A rider',
             status: 'pending' as const,
+            requestId: r.id,
           })),
       ]
     : [];
@@ -2172,6 +2219,11 @@ function EventDetailBody({
   // ALREADY-ACCEPTED member needs it even less — the confirmed carpool
   // block above already shows their real route/itinerary/member card.
   const showMultiPreview = previewMembers.length >= 2;
+  // When someone's still pending, the multi-preview below IS the route to
+  // look at (the combined one, amber, "if you accept") — also drawing the
+  // current confirmed route above it put two different maps on one screen
+  // with nothing saying which was real.
+  const pendingPreviewShowing = showMultiPreview && previewMembers.some((m) => m.status === 'pending');
   // Exactly one still-undecided request and nobody accepted yet: no
   // confirmed itinerary to show, and multi-preview won't take a single id —
   // but the request itself already carries a computed preview (see
@@ -2338,19 +2390,26 @@ function EventDetailBody({
             onFocus={onFocus}
             onCancelRider={onCancelMember}
           />
-          <Text style={styles.sectionTitle}>Route</Text>
-          <View style={styles.previewMap}>
-            <CarpoolMap
-              trips={[cp.driver, ...cp.riders]}
-              carpools={[cp]}
-              meId={meId}
-              selectedId={null}
-              onSelect={() => {}}
-              photosById={photosById}
-              avatarsById={avatarsById}
-              height={180}
-            />
-          </View>
+          {/* When someone's pending, MultiRiderPreview below shows THE map
+              (the combined "if you accept" one) — a second, different map of
+              just the current car above it read as two competing routes. */}
+          {!pendingPreviewShowing && (
+            <>
+              <Text style={styles.sectionTitle}>Route</Text>
+              <View style={styles.previewMap}>
+                <CarpoolMap
+                  trips={[cp.driver, ...cp.riders]}
+                  carpools={[cp]}
+                  meId={meId}
+                  selectedId={null}
+                  onSelect={() => {}}
+                  photosById={photosById}
+                  avatarsById={avatarsById}
+                  height={180}
+                />
+              </View>
+            </>
+          )}
           {/* When the driver can still reorder (2+ members, isDriver),
               MultiRiderPreview below renders this same itinerary with
               reorder arrows on it — showing it again here, static, would
@@ -2361,15 +2420,6 @@ function EventDetailBody({
               <Timeline timeline={cp.timeline} />
             </>
           )}
-          <CarMembers
-            carpool={cp}
-            meId={meId}
-            contacts={event.contacts}
-            acceptedRequestIds={event.accepted_request_ids}
-            viewerHome={viewerHome}
-            onFocus={onFocus}
-            onCancelRider={onCancelMember}
-          />
           {isDriver && owner && cp.riders.length > 0 && (
             <HeadingOutNudge
               owner={owner}
@@ -2433,14 +2483,21 @@ function EventDetailBody({
               avatarsById={avatarsById}
               onRefresh={onRefresh}
               onDone={onDone}
+              onRespond={onRespondInvite}
+              respondingId={respondingId}
             />
           )}
           {singlePendingPreview && singlePendingPreview.preview_carpool && (
             <View style={{ marginTop: 16 }}>
-              <Text style={styles.sectionTitle}>If you accept</Text>
+              <Text style={styles.sectionTitle}>
+                If you accept {singlePendingPreview.counterpart_username ?? 'this rider'}
+              </Text>
+              <Text style={styles.previewHint}>
+                This route only happens if you accept — nothing's confirmed yet.
+              </Text>
               {singlePendingPreview.preview_carpool.estimated_arrival && (
-                <Text style={styles.previewEta}>
-                  New ETA {hhmmRange(
+                <Text style={[styles.previewEta, { color: '#b45309' }]}>
+                  If accepted: ETA {hhmmRange(
                     singlePendingPreview.preview_carpool.estimated_arrival,
                     singlePendingPreview.preview_carpool.estimated_arrival_latest,
                   )}
@@ -2452,7 +2509,8 @@ function EventDetailBody({
               <View style={styles.previewMap}>
                 <CarpoolMap
                   trips={[singlePendingPreview.preview_carpool.driver, ...singlePendingPreview.preview_carpool.riders]}
-                  carpools={[singlePendingPreview.preview_carpool]}
+                  carpools={[]}
+                  unconfirmedCarpools={[singlePendingPreview.preview_carpool]}
                   meId={meId}
                   selectedId={null}
                   onSelect={() => {}}
@@ -2461,7 +2519,26 @@ function EventDetailBody({
                   height={180}
                 />
               </View>
-              <Timeline timeline={singlePendingPreview.preview_carpool.timeline} />
+              <Timeline timeline={singlePendingPreview.preview_carpool.timeline} color="#b45309" />
+              <View style={styles.askRow}>
+                <Text style={styles.askName} numberOfLines={1}>
+                  ⏳ {singlePendingPreview.counterpart_username ?? 'A rider'} (pending)
+                </Text>
+                <Pressable
+                  onPress={() => onRespondInvite(singlePendingPreview.id, 'decline')}
+                  disabled={respondingId === singlePendingPreview.id}
+                  style={[styles.reqBtn, styles.reqDecline, respondingId === singlePendingPreview.id && { opacity: 0.5 }]}
+                >
+                  <Text style={styles.reqDeclineText}>Decline</Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => onRespondInvite(singlePendingPreview.id, 'accept')}
+                  disabled={respondingId === singlePendingPreview.id}
+                  style={[styles.reqBtn, styles.reqAccept, respondingId === singlePendingPreview.id && { opacity: 0.5 }]}
+                >
+                  <Text style={styles.reqAcceptText}>Accept</Text>
+                </Pressable>
+              </View>
             </View>
           )}
         </>
@@ -2744,8 +2821,18 @@ export default function App() {
       // order rarely matches the visual list order, so the shared map at
       // the top used to default to some unrelated (or no) event's route
       // while the card you were actually looking at sat first in the list.
-      const defaultEvent = groupEventsByConfirmation(filteredEvs.filter((e) => !isPastEvent(e)))[0]?.events[0];
-      setSelectedId((cur) => cur ?? defaultEvent?.id ?? null);
+      //
+      // Also RE-default when the current selection no longer resolves to a
+      // live event (it was deleted elsewhere, or its window passed and it
+      // aged into History) — `cur ?? default` used to keep the stale id
+      // forever, and since the map only draws the SELECTED event's route,
+      // the whole map went permanently blank even with a confirmed event
+      // sitting right there in the list.
+      const activeEvs = filteredEvs.filter((e) => !isPastEvent(e));
+      const defaultEvent = groupEventsByConfirmation(activeEvs)[0]?.events[0];
+      setSelectedId((cur) =>
+        cur && activeEvs.some((e) => e.id === cur) ? cur : defaultEvent?.id ?? null,
+      );
       setError(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -2913,12 +3000,23 @@ export default function App() {
     : [];
   const meId = selected?.trip.id ?? null;
   // Real photos for the map's people pins, where already in hand client-side
-  // — your own (loaded with the profile) and confirmed car-mates' (already
-  // fetched as part of the selected event's contacts). No extra network cost.
+  // — your own (loaded with the profile), confirmed car-mates' (already
+  // fetched as part of the selected event's contacts), and pending
+  // requesters' (their contact card rides along with the request itself).
+  // The map plots pending riders' pins (see pendingForSelected above), so
+  // without that third source those pins fell back to the generic icon.
+  const pendingContactsForSelected = selected
+    ? incoming.filter((r) => r.driver_event_id === selected.trip.id && r.contact)
+    : [];
   const mapPhotos: Record<string, string | undefined> = {
     ...(meId && profile?.photo_base64 ? { [meId]: profile.photo_base64 } : {}),
     ...Object.fromEntries(
       (selected?.contacts ?? []).filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string]),
+    ),
+    ...Object.fromEntries(
+      pendingContactsForSelected
+        .filter((r) => r.contact!.photo_base64)
+        .map((r) => [r.rider_event_id, r.contact!.photo_base64 as string]),
     ),
   };
   // Same idea, one tier down — a chosen avatar emoji for anyone with no real
@@ -2927,6 +3025,11 @@ export default function App() {
     ...(meId && profile?.avatar_emoji ? { [meId]: profile.avatar_emoji } : {}),
     ...Object.fromEntries(
       (selected?.contacts ?? []).filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string]),
+    ),
+    ...Object.fromEntries(
+      pendingContactsForSelected
+        .filter((r) => r.contact!.avatar_emoji)
+        .map((r) => [r.rider_event_id, r.contact!.avatar_emoji as string]),
     ),
   };
   // One-time events whose window has already passed move out of the main
