@@ -360,6 +360,36 @@ def init_db() -> None:
                    UNIQUE (group_event_id, owner)
                )"""
         )
+        # Propose-then-confirm: the solver (group_matcher.assign_roles)
+        # computes a proposed driver + ordered riders for ONE leg, persisted
+        # here so a re-fetch doesn't silently recompute a different answer
+        # out from under someone who's still deciding. `occ_date` is NULL for
+        # the series-wide default proposal, or a specific real ISO date for a
+        # one-date override (e.g. the series driver dropped out that day —
+        # see phase 5's occurrence_exceptions). `generation` increments each
+        # time this (group_event_id, leg, occ_date) combination is
+        # re-proposed; old generations are kept for history, never deleted.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS assignments (
+                   id             TEXT PRIMARY KEY,
+                   group_event_id TEXT NOT NULL,
+                   leg            TEXT NOT NULL,    -- 'outbound' | 'return'
+                   occ_date       TEXT,
+                   generation     INTEGER NOT NULL,
+                   driver_owner   TEXT NOT NULL,
+                   created_at     TEXT NOT NULL
+               )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS assignment_members (
+                   assignment_id TEXT NOT NULL,
+                   owner         TEXT NOT NULL,
+                   seat_role     TEXT NOT NULL,    -- 'driver' | 'rider' — the solver's OUTPUT
+                   pickup_order  INTEGER,
+                   response      TEXT NOT NULL DEFAULT 'pending',  -- 'pending' | 'accepted' | 'declined'
+                   PRIMARY KEY (assignment_id, owner)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -1888,6 +1918,123 @@ def set_participant_status(group_event_id: str, owner: str, status: str) -> bool
         cur = conn.execute(
             "UPDATE event_participants SET status = ? WHERE group_event_id = ? AND owner = ?",
             (status, group_event_id, owner),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+# --- Assignments (propose-then-confirm) ---------------------------------
+# One "propose" call persists a fresh generation of assignments (one row per
+# car) + assignment_members (one row per person in that car, carrying the
+# solver's OUTPUT seat_role). See group_matcher.assign_roles for how a
+# generation's cars/members are computed; this layer only stores the result
+# and tracks each member's own accept/decline.
+
+def latest_generation(group_event_id: str, leg: str, occ_date: str | None) -> int:
+    """The highest generation number already used for this (event, leg,
+    date) combination, or 0 if none yet — the next propose call uses +1."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            """SELECT MAX(generation) AS g FROM assignments
+               WHERE group_event_id = ? AND leg = ? AND occ_date IS ?""",
+            (group_event_id, leg, occ_date),
+        ).fetchone()
+        return (row["g"] or 0) if row else 0
+    finally:
+        conn.close()
+
+
+def create_assignment_generation(
+    group_event_id: str, leg: str, occ_date: str | None,
+    cars: list[dict],
+) -> int:
+    """Persist a fresh generation of proposed cars for (event, leg, date).
+    Each item in `cars` is {"driver_owner": str, "members": [{"owner": str,
+    "seat_role": "driver"|"rider", "pickup_order": int|None}]}. Returns the
+    new generation number."""
+    conn = _connect()
+    try:
+        generation = (
+            conn.execute(
+                """SELECT MAX(generation) AS g FROM assignments
+                   WHERE group_event_id = ? AND leg = ? AND occ_date IS ?""",
+                (group_event_id, leg, occ_date),
+            ).fetchone()["g"] or 0
+        ) + 1
+        now = datetime.now().isoformat()
+        for car in cars:
+            assignment_id = uuid4().hex
+            conn.execute(
+                """INSERT INTO assignments
+                   (id, group_event_id, leg, occ_date, generation, driver_owner, created_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (assignment_id, group_event_id, leg, occ_date, generation, car["driver_owner"], now),
+            )
+            for m in car["members"]:
+                conn.execute(
+                    """INSERT INTO assignment_members (assignment_id, owner, seat_role, pickup_order)
+                       VALUES (?,?,?,?)""",
+                    (assignment_id, m["owner"], m["seat_role"], m.get("pickup_order")),
+                )
+        conn.commit()
+        return generation
+    finally:
+        conn.close()
+
+
+def get_assignments(group_event_id: str, leg: str, occ_date: str | None, generation: int | None = None) -> list[sqlite3.Row]:
+    """The assignment (car) rows for a generation — the latest one if
+    `generation` is omitted."""
+    conn = _connect()
+    try:
+        gen = generation if generation is not None else latest_generation(group_event_id, leg, occ_date)
+        return conn.execute(
+            """SELECT * FROM assignments
+               WHERE group_event_id = ? AND leg = ? AND occ_date IS ? AND generation = ?
+               ORDER BY driver_owner""",
+            (group_event_id, leg, occ_date, gen),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_assignment(assignment_id: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM assignments WHERE id = ?", (assignment_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def assignment_members(assignment_id: str) -> list[sqlite3.Row]:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM assignment_members WHERE assignment_id = ? ORDER BY pickup_order", (assignment_id,)
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_assignment_member(assignment_id: str, owner: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM assignment_members WHERE assignment_id = ? AND owner = ?", (assignment_id, owner)
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def set_assignment_member_response(assignment_id: str, owner: str, response: str) -> bool:
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE assignment_members SET response = ? WHERE assignment_id = ? AND owner = ?",
+            (response, assignment_id, owner),
         )
         conn.commit()
         return cur.rowcount > 0

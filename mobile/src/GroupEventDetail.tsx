@@ -6,10 +6,13 @@
  * screen just shows/edits/leaves your own participation.
  */
 
+import { useEffect, useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
 
+import { getGroupEventAssignments, proposeGroupEvent, respondAssignment } from './api';
+import { ProposedAssignmentSection } from './ProposedAssignmentView';
 import { hhmm } from './theme';
-import { GroupEvent, Participant } from './types';
+import { GroupEvent, Participant, ProposedLeg } from './types';
 
 function participantLine(p: Participant): string {
   const legs = [p.join_outbound ? 'there' : null, p.join_return ? 'back' : null].filter(Boolean).join(' + ');
@@ -31,6 +34,52 @@ export function GroupEventDetail({
   onClose: () => void;
 }) {
   const mine = event.participants.find((p) => p.owner === meId);
+  const [outboundLeg, setOutboundLeg] = useState<ProposedLeg | null>(null);
+  const [returnLeg, setReturnLeg] = useState<ProposedLeg | null>(null);
+  const [proposing, setProposing] = useState(false);
+  const [respondingId, setRespondingId] = useState<string | null>(null);
+
+  // Load whatever's already been proposed (if anything) when the sheet
+  // opens — this is a plain view, it never triggers a fresh solve on its own.
+  useEffect(() => {
+    let alive = true;
+    getGroupEventAssignments(meId, event.id)
+      .then((r) => { if (alive) { setOutboundLeg(r.outbound); setReturnLeg(r.return_leg); } })
+      .catch(() => { /* nothing proposed yet, or offline — leave the section empty */ });
+    return () => { alive = false; };
+  }, [event.id, meId]);
+
+  async function propose() {
+    setProposing(true);
+    try {
+      const r = await proposeGroupEvent(meId, event.id);
+      setOutboundLeg(r.outbound);
+      setReturnLeg(r.return_leg);
+    } catch (e) {
+      Alert.alert("Couldn't propose", e instanceof Error ? e.message : String(e));
+    } finally {
+      setProposing(false);
+    }
+  }
+
+  // Re-fetch BOTH legs after any response rather than trying to patch local
+  // state in place — a declined driver role re-proposes server-side, and the
+  // response body doesn't say which leg it belongs to, so a full re-fetch is
+  // both simpler and unambiguous.
+  async function respond(assignmentId: string, decision: 'accept' | 'decline') {
+    setRespondingId(assignmentId);
+    try {
+      await respondAssignment(meId, assignmentId, decision);
+      const r = await getGroupEventAssignments(meId, event.id);
+      setOutboundLeg(r.outbound);
+      setReturnLeg(r.return_leg);
+    } catch (e) {
+      Alert.alert("Couldn't respond", e instanceof Error ? e.message : String(e));
+    } finally {
+      setRespondingId(null);
+    }
+  }
+
   async function share() {
     try {
       await Share.share({
@@ -97,6 +146,16 @@ export function GroupEventDetail({
               <Text style={styles.meta} numberOfLines={1}>{participantLine(p)}</Text>
             </View>
           ))}
+
+          <ProposedAssignmentSection
+            outbound={outboundLeg}
+            returnLeg={returnLeg}
+            meId={meId}
+            proposing={proposing}
+            respondingId={respondingId}
+            onPropose={propose}
+            onRespond={respond}
+          />
         </ScrollView>
       </View>
     </Modal>

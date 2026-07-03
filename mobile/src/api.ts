@@ -30,6 +30,8 @@ import {
   Message,
   MultiPreview,
   ParticipantIn,
+  ProposedLeg,
+  ProposeResult,
   Profile,
   RedeemInviteResult,
   RequestOut,
@@ -296,6 +298,27 @@ export async function updateParticipation(
 
 export const leaveGroupEvent = (owner: string, groupEventId: string) =>
   postJson<{ left: boolean }>(`/group-events/${encodeURIComponent(groupEventId)}/leave`, { owner });
+
+/** Run the solver fresh for both legs of a group event and persist the
+ * result as a new generation each participant can accept/decline. */
+export const proposeGroupEvent = (owner: string, groupEventId: string, occDate?: string | null) =>
+  postJson<ProposeResult>(`/group-events/${encodeURIComponent(groupEventId)}/propose`, { owner, occ_date: occDate ?? null });
+
+/** View the current proposal without triggering a fresh solve. */
+export async function getGroupEventAssignments(owner: string, groupEventId: string): Promise<ProposeResult> {
+  const res = await fetch(
+    `${BASE_URL}/group-events/${encodeURIComponent(groupEventId)}/assignments?owner=${encodeURIComponent(owner)}`,
+  );
+  if (!res.ok) throw new Error(`Loading the proposal failed (${res.status})`);
+  return (await res.json()) as ProposeResult;
+}
+
+/** Accept or decline YOUR OWN row in a proposed car. Declining a proposed
+ * DRIVER role re-proposes that leg immediately (excluding you as a driver
+ * candidate) — the return value is the new ProposedLeg when that happens,
+ * else null. */
+export const respondAssignment = (owner: string, assignmentId: string, decision: 'accept' | 'decline') =>
+  postJson<ProposedLeg | null>(`/assignments/${encodeURIComponent(assignmentId)}/respond`, { owner, decision });
 
 // --- persistent events -----------------------------------------------------
 /** All my saved events (each with its current match). */

@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app import db
 from app.geocoding import GeocodingError, NominatimGeocoder
+from app.group_matcher import LegParticipant, assign_roles
 from app.matcher import (
     GRACE_MINUTES_PER_PICKUP,
     build_timeline,
@@ -39,7 +40,7 @@ from app.matcher import (
     match,
     same_destination,
 )
-from app.models import Carpool, Location, Role, Trip
+from app.models import Carpool, Location, Role, TimeWindow, Trip
 from app.pool import POOL_TRIPS
 from app.routing import HaversineRouter, OsrmError, OsrmRouter, RoutingProvider
 
@@ -801,6 +802,234 @@ class LeaveGroupEventBody(BaseModel):
 @app.post("/group-events/{group_event_id}/leave")
 def leave_group_event(group_event_id: str, body: LeaveGroupEventBody) -> dict[str, bool]:
     return {"left": db.set_participant_status(group_event_id, body.owner, "left")}
+
+
+# --- Propose-then-confirm: role-as-output solver ----------------------------
+# See app/group_matcher.py for the actual "who drives" algorithm — this layer
+# turns a group event's live participant rows into the synthetic Trips it
+# needs, persists whatever it decides as a new "generation" (see
+# db.create_assignment_generation), and lets each affected person accept or
+# decline their own row. Nobody's role is ever chosen up front by a person;
+# it's always this solver's output.
+
+def _leg_participants(
+    ge_row, leg: str, exclude_as_driver: frozenset[str] = frozenset()
+) -> tuple[list[LegParticipant], dict[str, str]]:
+    """Build this leg's synthetic Trips from the event's live participant
+    rows. Returns (participants, trip_id -> owner) — the id map is needed
+    because `Trip.id` is the participant row's own id (a stable per-person
+    per-event key), not their account owner id, and the solver's output
+    (`LegCar.carpool.riders`) only carries Trips."""
+    dest = Location(lat=ge_row["dest_lat"], lng=ge_row["dest_lng"], label=ge_row["dest_label"] or "")
+    out: list[LegParticipant] = []
+    id_to_owner: dict[str, str] = {}
+    for row in db.list_participants(ge_row["id"], status="joined"):
+        origin = Location(lat=row["origin_lat"], lng=row["origin_lng"], label=row["origin_label"] or "")
+        family = db.get_username(row["owner"]) or row["owner"]
+        if leg == "outbound":
+            if not row["join_outbound"]:
+                continue
+            trip = Trip(
+                id=row["id"], family=family, role=Role.RIDER, origin=origin, destination=dest,
+                pickup=TimeWindow(earliest=row["out_pickup_earliest"], latest=row["out_pickup_latest"]),
+                arrival=TimeWindow(earliest=ge_row["out_arrival_earliest"], latest=ge_row["out_arrival_latest"]),
+                seats=row["seats"], share_ok=bool(row["share_ok"]),
+            )
+        else:
+            if not row["join_return"]:
+                continue
+            trip = Trip(
+                id=row["id"], family=family, role=Role.RIDER, origin=dest, destination=origin,
+                pickup=TimeWindow(earliest=ge_row["ret_pickup_earliest"], latest=ge_row["ret_pickup_latest"]),
+                arrival=TimeWindow(earliest=row["ret_arrival_earliest"], latest=row["ret_arrival_latest"]),
+                seats=row["seats"], share_ok=bool(row["share_ok"]),
+            )
+        id_to_owner[trip.id] = row["owner"]
+        out.append(LegParticipant(
+            owner=row["owner"], trip=trip,
+            can_drive=bool(row["can_drive"]) and row["owner"] not in exclude_as_driver,
+            prefers_to_drive=bool(row["prefers_to_drive"]) and row["owner"] not in exclude_as_driver,
+        ))
+    return out, id_to_owner
+
+
+class ProposedMemberOut(BaseModel):
+    owner: str
+    username: str | None = None
+    seat_role: str    # 'driver' | 'rider' — the solver's OUTPUT
+    pickup_order: int | None = None
+    response: str     # 'pending' | 'accepted' | 'declined'
+
+
+class ProposedCarOut(BaseModel):
+    id: str  # the assignment id — respond to it via POST /assignments/{id}/respond
+    driver_owner: str
+    members: list[ProposedMemberOut]
+    # None only when re-viewing (GET .../assignments) a stale proposal whose
+    # manifest is no longer feasible given someone's CURRENT data — a fresh
+    # POST .../propose always returns a real Carpool here.
+    carpool: Carpool | None = None
+
+
+class ProposedLegOut(BaseModel):
+    generation: int
+    cars: list[ProposedCarOut] = []
+    unmatched_owners: list[str] = []  # joined this leg, but nobody could carry them and they can't drive
+
+
+def _solve_and_persist_leg(
+    ge_row, leg: str, occ_date: str | None, exclude_as_driver: frozenset[str] = frozenset()
+) -> ProposedLegOut | None:
+    """None means nobody's even joined this leg — nothing to propose."""
+    participants, id_to_owner = _leg_participants(ge_row, leg, exclude_as_driver)
+    if not participants:
+        return None
+    result = assign_roles(_router, participants)
+    cars_for_db = [
+        {
+            "driver_owner": car.driver_owner,
+            "members": [{"owner": car.driver_owner, "seat_role": "driver", "pickup_order": None}] + [
+                {"owner": id_to_owner[r.id], "seat_role": "rider", "pickup_order": idx}
+                for idx, r in enumerate(car.carpool.riders)
+            ],
+        }
+        for car in result.cars
+    ]
+    generation = db.create_assignment_generation(ge_row["id"], leg, occ_date, cars_for_db)
+    assignment_rows = db.get_assignments(ge_row["id"], leg, occ_date, generation)
+    cars_out = []
+    for a_row, car in zip(assignment_rows, result.cars):
+        member_rows = db.assignment_members(a_row["id"])
+        cars_out.append(ProposedCarOut(
+            id=a_row["id"], driver_owner=car.driver_owner, carpool=car.carpool,
+            members=[
+                ProposedMemberOut(
+                    owner=m["owner"], username=db.get_username(m["owner"]),
+                    seat_role=m["seat_role"], pickup_order=m["pickup_order"], response=m["response"],
+                )
+                for m in member_rows
+            ],
+        ))
+    return ProposedLegOut(generation=generation, cars=cars_out, unmatched_owners=result.unmatched_owners)
+
+
+class ProposeGroupEventBody(BaseModel):
+    owner: str
+    occ_date: str | None = None  # None = the series-wide default proposal
+
+
+class ProposeGroupEventResponse(BaseModel):
+    outbound: ProposedLegOut | None = None
+    return_leg: ProposedLegOut | None = None
+
+
+@app.post("/group-events/{group_event_id}/propose", response_model=ProposeGroupEventResponse)
+def propose_group_event(group_event_id: str, body: ProposeGroupEventBody) -> ProposeGroupEventResponse:
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, body.owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    try:
+        outbound = _solve_and_persist_leg(ge_row, "outbound", body.occ_date)
+        return_leg = _solve_and_persist_leg(ge_row, "return", body.occ_date) if ge_row["two_way"] else None
+    except ValueError as e:
+        # A participant's own numbers don't form a sane window (e.g. arrival
+        # before pickup) — a data problem on one person's join, not a server
+        # error. Surfaced as a normal rejected request, not a 500.
+        raise HTTPException(422, f"can't propose: {e}") from e
+    return ProposeGroupEventResponse(outbound=outbound, return_leg=return_leg)
+
+
+def _leg_out_from_latest_generation(ge_row, leg: str, occ_date: str | None) -> ProposedLegOut | None:
+    """View the CURRENT (latest) proposal for a leg without re-running the
+    solver — rebuilds each car's route/timeline fresh from live participant
+    data (so times/ETAs stay accurate even between propose calls), but keeps
+    the already-decided driver/rider/order and everyone's accept/decline
+    exactly as persisted. None if nobody's proposed this leg yet."""
+    generation = db.latest_generation(ge_row["id"], leg, occ_date)
+    if generation == 0:
+        return None
+    assignment_rows = db.get_assignments(ge_row["id"], leg, occ_date, generation)
+    participants, _ = _leg_participants(ge_row, leg)
+    trip_by_owner = {p.owner: p.trip for p in participants}
+    cars_out = []
+    for a_row in assignment_rows:
+        member_rows = db.assignment_members(a_row["id"])
+        driver_trip = trip_by_owner.get(a_row["driver_owner"])
+        rider_trips = [
+            trip_by_owner[m["owner"]] for m in member_rows
+            if m["seat_role"] == "rider" and m["owner"] in trip_by_owner
+        ]
+        carpool = None
+        if driver_trip is not None:
+            sched = feasible_schedule(_router, driver_trip, rider_trips)
+            if sched is not None:
+                carpool = Carpool(
+                    driver=driver_trip, riders=rider_trips,
+                    total_detour_minutes=sched.detour_minutes, estimated_arrival=sched.arrival_if_earliest,
+                    estimated_arrival_latest=sched.arrival_if_earliest
+                    + timedelta(minutes=GRACE_MINUTES_PER_PICKUP * len(rider_trips)),
+                    timeline=build_timeline(_router, driver_trip, rider_trips, sched.earliest_departure),
+                )
+        cars_out.append(ProposedCarOut(
+            id=a_row["id"], driver_owner=a_row["driver_owner"], carpool=carpool,
+            members=[
+                ProposedMemberOut(
+                    owner=m["owner"], username=db.get_username(m["owner"]),
+                    seat_role=m["seat_role"], pickup_order=m["pickup_order"], response=m["response"],
+                )
+                for m in member_rows
+            ],
+        ))
+    return ProposedLegOut(generation=generation, cars=cars_out, unmatched_owners=[])
+
+
+@app.get("/group-events/{group_event_id}/assignments", response_model=ProposeGroupEventResponse)
+def get_group_event_assignments(group_event_id: str, owner: str) -> ProposeGroupEventResponse:
+    """View the current proposal(s) without triggering a fresh solve —
+    e.g. to open the review screen, or after a poll tick."""
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    return ProposeGroupEventResponse(
+        outbound=_leg_out_from_latest_generation(ge_row, "outbound", None),
+        return_leg=_leg_out_from_latest_generation(ge_row, "return", None) if ge_row["two_way"] else None,
+    )
+
+
+class RespondAssignmentBody(BaseModel):
+    owner: str
+    decision: str  # 'accept' | 'decline'
+
+
+@app.post("/assignments/{assignment_id}/respond", response_model=ProposedLegOut | None)
+def respond_assignment(assignment_id: str, body: RespondAssignmentBody) -> ProposedLegOut | None:
+    """Accept or decline YOUR OWN row in a proposed car. Declining a proposed
+    DRIVER role re-proposes that same leg/occurrence immediately, excluding
+    you as a driver candidate this time (you can still end up a rider) —
+    otherwise the group would be stuck on a driver who already said no with
+    no path forward. Declining a rider role just records it; nothing about
+    the assignment forces you to be reconsidered automatically.
+    """
+    if body.decision not in ("accept", "decline"):
+        raise HTTPException(422, "decision must be 'accept' or 'decline'")
+    assignment = db.get_assignment(assignment_id)
+    if assignment is None:
+        raise HTTPException(404, "no such assignment")
+    member = db.get_assignment_member(assignment_id, body.owner)
+    if member is None:
+        raise HTTPException(404, "this assignment doesn't include you")
+    status = "accepted" if body.decision == "accept" else "declined"
+    db.set_assignment_member_response(assignment_id, body.owner, status)
+
+    if status == "declined" and member["seat_role"] == "driver":
+        ge_row = db.get_group_event(assignment["group_event_id"])
+        if ge_row is not None:
+            return _solve_and_persist_leg(
+                ge_row, assignment["leg"], assignment["occ_date"], exclude_as_driver=frozenset({body.owner}),
+            )
+    return None
 
 
 @app.get("/geocode", response_model=GeocodeResponse)

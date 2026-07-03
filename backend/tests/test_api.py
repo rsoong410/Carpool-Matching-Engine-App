@@ -285,13 +285,14 @@ def test_leaving_a_group_removes_membership_but_owner_can_remove_others():
     ).json()["removed"] is True
 
 
-def _participant(lat, lng, out=True, ret=False, two_way=False, can_drive=False, seats=1):
+def _participant(lat, lng, out=True, ret=False, two_way=False, can_drive=False, seats=1, prefers=False):
     """A ParticipantIn body for the group-event tests. `out`/`ret` control
     join_outbound/join_return; only include the windows a joined leg needs."""
     d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     body = {
         "origin": {"lat": lat, "lng": lng, "label": "Home"},
-        "can_drive": can_drive, "seats": seats, "join_outbound": out, "join_return": ret,
+        "can_drive": can_drive, "prefers_to_drive": prefers, "seats": seats,
+        "join_outbound": out, "join_return": ret,
     }
     if out:
         body["out_pickup_earliest"] = f"{d}T07:30:00"
@@ -456,6 +457,131 @@ def test_update_participation_changes_own_join_but_requires_having_joined():
     }).json()
     mine = next(p for p in updated["participants"] if p["owner"] == owner["token"])
     assert mine["can_drive"] is True and mine["seats"] == 4
+
+
+def test_proposal_assigns_a_driver_and_riders_role_is_output():
+    """Nobody declared a role at join time — the proposal decides it."""
+    owner = client.post("/signup", json={"username": f"prop-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        owner["token"], participant=_participant(37.7560, -122.4290, can_drive=False),
+    )).json()
+    driver = client.post("/signup", json={"username": f"prop-d-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": driver["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=True, seats=3),
+    })
+
+    resp = client.post(f"/group-events/{ge['id']}/propose", json={"owner": owner["token"]}).json()
+    assert resp["return_leg"] is None
+    outbound = resp["outbound"]
+    assert len(outbound["cars"]) == 1
+    car = outbound["cars"][0]
+    assert car["driver_owner"] == driver["token"]
+    owner_member = next(m for m in car["members"] if m["owner"] == owner["token"])
+    assert owner_member["seat_role"] == "rider"
+    driver_member = next(m for m in car["members"] if m["owner"] == driver["token"])
+    assert driver_member["seat_role"] == "driver"
+    assert outbound["unmatched_owners"] == []
+    assert car["carpool"] is not None
+
+
+def test_outbound_and_return_can_have_different_drivers():
+    """Each leg is solved independently — a different person can drive each
+    way. A joins both legs (no preference); B joins ONLY the return leg and
+    prefers to drive it, so the return car has a different driver than
+    outbound (where B never even participates)."""
+    a = client.post("/signup", json={"username": f"legs-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], two_way=True,
+        participant=_participant(37.7560, -122.4290, out=True, ret=True, two_way=True, can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"legs-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, out=False, ret=True, can_drive=True, prefers=True, seats=3),
+    })
+
+    resp = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    outbound_drivers = {c["driver_owner"] for c in resp["outbound"]["cars"]}
+    return_drivers = {c["driver_owner"] for c in resp["return_leg"]["cars"]}
+    assert outbound_drivers == {a["token"]}     # b never joined outbound
+    assert return_drivers == {b["token"]}       # b prefers to drive, and does
+    return_car = resp["return_leg"]["cars"][0]
+    a_member = next(m for m in return_car["members"] if m["owner"] == a["token"])
+    assert a_member["seat_role"] == "rider"     # a rides home instead of driving
+
+
+def test_participant_only_joining_outbound_is_absent_from_return_proposal():
+    """"Rides to school, not back" — someone who only joined the outbound leg
+    never appears in the return leg's proposal at all, matched or unmatched."""
+    a = client.post("/signup", json={"username": f"oneway-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], two_way=True,
+        participant=_participant(37.7560, -122.4290, out=True, ret=True, two_way=True, can_drive=True, seats=3),
+    )).json()
+    c = client.post("/signup", json={"username": f"oneway-c-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": c["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, out=True, ret=False, can_drive=False),
+    })
+
+    resp = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    outbound_owners = {m["owner"] for car in resp["outbound"]["cars"] for m in car["members"]}
+    assert c["token"] in outbound_owners
+
+    return_owners = {m["owner"] for car in resp["return_leg"]["cars"] for m in car["members"]}
+    assert c["token"] not in return_owners
+    assert c["token"] not in resp["return_leg"]["unmatched_owners"]
+
+
+def test_declining_proposed_driver_role_triggers_reproposal():
+    """A declines the driver role they were proposed for — the leg is
+    re-proposed immediately, excluding A as a driver candidate this time."""
+    a = client.post("/signup", json={"username": f"decl-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, prefers=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"decl-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=True, seats=3),
+    })
+
+    first = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    car = first["outbound"]["cars"][0]
+    assert car["driver_owner"] == a["token"]  # a's stated preference is honored first
+
+    resp = client.post(f"/assignments/{car['id']}/respond", json={"owner": a["token"], "decision": "decline"})
+    assert resp.status_code == 200
+    reproposed = resp.json()
+    assert reproposed is not None
+    new_car = reproposed["cars"][0]
+    assert new_car["driver_owner"] == b["token"]
+    a_member = next(m for m in new_car["members"] if m["owner"] == a["token"])
+    assert a_member["seat_role"] == "rider"
+
+
+def test_accept_assignment_confirms_seat():
+    owner = client.post("/signup", json={"username": f"acc-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        owner["token"], participant=_participant(37.7560, -122.4290, can_drive=False),
+    )).json()
+    driver = client.post("/signup", json={"username": f"acc-d-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": driver["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=True, seats=3),
+    })
+    proposed = client.post(f"/group-events/{ge['id']}/propose", json={"owner": owner["token"]}).json()
+    car = proposed["outbound"]["cars"][0]
+
+    resp = client.post(f"/assignments/{car['id']}/respond", json={"owner": owner["token"], "decision": "accept"})
+    assert resp.status_code == 200
+    assert resp.json() is None  # accepting doesn't trigger a re-proposal
+
+    viewed = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": owner["token"]}).json()
+    viewed_car = viewed["outbound"]["cars"][0]
+    owner_member = next(m for m in viewed_car["members"] if m["owner"] == owner["token"])
+    assert owner_member["response"] == "accepted"
 
 
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():

@@ -409,3 +409,39 @@ export interface GroupEvent {
   invite_code: string;
   participants: Participant[];
 }
+
+/** One person's role in a proposed car — the solver's OUTPUT, never
+ * self-declared. `response` is THIS person's own accept/decline. */
+export interface ProposedMember {
+  owner: string;
+  username: string | null;
+  seat_role: 'driver' | 'rider';
+  pickup_order: number | null;
+  response: 'pending' | 'accepted' | 'declined';
+}
+
+/** One proposed car for a leg — respond to your own row via
+ * POST /assignments/{id}/respond, keyed by this `id`. */
+export interface ProposedCar {
+  id: string; // the assignment id
+  driver_owner: string;
+  members: ProposedMember[];
+  // Null only when re-viewing a stale proposal whose manifest no longer
+  // computes (someone changed their own numbers since); a fresh propose
+  // always includes a real Carpool.
+  carpool: Carpool | null;
+}
+
+/** The current (or freshly re-solved) proposal for ONE leg. */
+export interface ProposedLeg {
+  generation: number;
+  cars: ProposedCar[];
+  unmatched_owners: string[]; // joined this leg, but nobody could carry them and they can't drive
+}
+
+/** Both legs' proposals together — what POST .../propose and
+ * GET .../assignments both return. `return_leg` is null for a one-way event. */
+export interface ProposeResult {
+  outbound: ProposedLeg | null;
+  return_leg: ProposedLeg | null;
+}
