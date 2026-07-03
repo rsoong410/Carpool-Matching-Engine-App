@@ -85,6 +85,14 @@ function buildHtml(
   <style>${LEAFLET_CSS}</style>
   <style>
     html, body, #map { height: 100%; margin: 0; padding: 0; }
+    /* Start hidden and fade in only once the map has a real (non-zero) size
+       and has been fit to its content. The WebView can hand Leaflet a 0x0
+       container at init, so markers briefly project to pixel (0,0) — the top-
+       left corner — and then visibly slide to their real spots once the size
+       settles. Hiding until it's laid out means the map just appears in place
+       instead of sliding in from the corner. */
+    #map { opacity: 0; transition: opacity 0.12s ease-out; }
+    #map.ready { opacity: 1; }
     /* Non-person icons (destination flag, home, live driver) — unchanged
        solid-fill circle. */
     .badge {
@@ -163,14 +171,29 @@ function buildHtml(
     // only its controls over a bare grey background and never requests tiles.
     // Watch the container for any size change and re-measure each time, plus a
     // few timed retries as a backstop for platforms without ResizeObserver.
+    // Re-measure WITHOUT animating (animate/pan:false) — an animated
+    // invalidateSize pan is itself part of what made everything visibly slide.
+    // Once the container actually has a size, reveal the map (see the #map
+    // opacity CSS) so it appears already laid out instead of sliding in.
+    function remeasure() {
+      map.invalidateSize({ animate: false, pan: false });
+      var el = document.getElementById('map');
+      if (el && map.getSize().x > 0) el.classList.add('ready');
+    }
     try {
       if (window.ResizeObserver) {
-        var ro = new ResizeObserver(function () { map.invalidateSize(); });
+        var ro = new ResizeObserver(function () { remeasure(); });
         ro.observe(document.getElementById('map'));
       }
     } catch (e) { /* ResizeObserver unavailable — the timed retries below cover it */ }
+    // Re-run the FULL fit (not just remeasure) on each retry: if the very
+    // first fitDefault at script end ran while the container was still 0x0,
+    // its fitBounds framed against a zero size and would reveal at the wrong
+    // zoom. window.recenter === fitDefault (defined synchronously below, so
+    // it exists by the time any of these fire); it re-measures, re-frames,
+    // and reveals once there's a real size.
     [50, 200, 500, 1000].forEach(function (ms) {
-      setTimeout(function () { map.invalidateSize(); }, ms);
+      setTimeout(function () { (window.recenter || remeasure)(); }, ms);
     });
     // Surface any uncaught error in this page back to React Native (logged in
     // the JS console there) instead of it silently halting the script and
@@ -393,7 +416,16 @@ function buildHtml(
       const photo = D.photos && D.photos[t.id];
       const avatarEmoji = D.avatars && D.avatars[t.id];
       const initial = esc((t.family || '?').charAt(0).toUpperCase());
-      const mk = L.marker(pos, { icon: personBadge(isMe, photo, avatarEmoji, initial) }).addTo(map).bindPopup(popup);
+      // "You" is always added to the map FIRST, so with plain draw-order it
+      // sits at the BOTTOM of the marker stack — any other pin drawn at a
+      // nearly-identical spot (e.g. a pending rider whose pickup is right on
+      // your route) lands on top and hides yours, which read as "my icon
+      // doesn't show but everyone else's does." Lift your own marker above the
+      // rest so it's never the one buried.
+      const mk = L.marker(pos, {
+        icon: personBadge(isMe, photo, avatarEmoji, initial),
+        zIndexOffset: isMe ? 1000 : 0,
+      }).addTo(map).bindPopup(popup);
       markerById[t.id] = mk;
       markerObstacles.push(mk);
       // Queue "You" now; the carpool loop below upgrades it to "You · <time>"
@@ -652,15 +684,18 @@ function buildHtml(
     // nothing else ever re-measures it. invalidateSize() forces a fresh
     // measurement right before we use it.
     function fitDefault() {
-      map.invalidateSize();
+      remeasure();
       const pts = routePoints.length > 1 ? routePoints : allPoints;
-      if (pts.length > 1) map.fitBounds(pts, { padding: fitPad() });
-      else if (pts.length === 1) map.setView(pts[0], 15);
+      // animate:false throughout — the whole point is for the final framing to
+      // be in place from the first painted frame, not panned/zoomed into view
+      // (which read as the map "sliding into position").
+      if (pts.length > 1) map.fitBounds(pts, { padding: fitPad(), animate: false });
+      else if (pts.length === 1) map.setView(pts[0], 15, { animate: false });
       // No events at all yet (nothing to plot) — center on the account's own
       // saved home instead of a hardcoded San Francisco fallback, so a brand
       // new user in any city sees somewhere meaningful, not a random city.
-      else if (D.homeFallback) map.setView([D.homeFallback.lat, D.homeFallback.lng], 13);
-      else map.setView([37.78, -122.41], 12);
+      else if (D.homeFallback) map.setView([D.homeFallback.lat, D.homeFallback.lng], 13, { animate: false });
+      else map.setView([37.78, -122.41], 12, { animate: false });
       placeTooltips();
     }
 
