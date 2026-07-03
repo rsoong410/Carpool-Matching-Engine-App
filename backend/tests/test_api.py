@@ -1422,12 +1422,19 @@ def test_rider_rates_driver_after_confirmed_ride():
 
 
 def test_recurrence_mismatch_excludes_candidates_and_blocks_requests():
-    """A weekend-only driver and a one-time rider (fixture date is a Tuesday)
-    never fall on the same day -> not offered as a candidate on either side,
-    and a direct request between them is rejected."""
+    """A driver who only drives on days the one-time rider never travels never
+    falls on the same day -> not offered as a candidate on either side, and a
+    direct request between them is rejected. The driver's recurrence is derived
+    from the rider's actual (tomorrow's) weekday so this doesn't depend on what
+    real day the suite happens to run — it used to hardcode Sun/Sat and broke
+    every weekend."""
+    # `_me` dates one-time events to tomorrow; app weekday convention is
+    # 0=Sun..6=Sat. Pick three driver days that deliberately EXCLUDE it.
+    tomorrow_dow = ((datetime.now() + timedelta(days=1)).weekday() + 1) % 7
+    driver_days = sorted({(tomorrow_dow + off) % 7 for off in (1, 2, 3)})
     drv = client.post("/signup", json={"username": f"rec-d-{os.getpid()}", "password": "secret"}).json()
     drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [0, 6],  # Sun/Sat only
+        "owner": drv["token"], "days": driver_days,
         "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
     }).json()
 
@@ -1763,6 +1770,55 @@ def test_invite_code_rejects_invalid_own_code_and_non_driver_codes():
 
     for o, e in [(drv, drv_event), (rider, rider_event), (drv2, drv2_event)]:
         client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
+
+
+def test_redeem_is_rejected_when_the_rider_does_not_fit_the_driver_car():
+    """Redeeming auto-accepts, so an infeasible join (the redeemer's own
+    window can't be worked into the driver's route) must be refused up front
+    (409) — never auto-accepted into a car the matcher then silently drops
+    them from, which used to leave them staring at the driver's OTHER rider
+    as if it were their own ride."""
+    drv = client.post("/signup", json={"username": f"redeemfit-d-{os.getpid()}", "password": "secret"}).json()
+    drv_event = client.post("/events", json={
+        "owner": drv["token"], "days": [],
+        "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
+    }).json()
+    code = drv_event["invite_code"]
+    rider = client.post("/signup", json={"username": f"redeemfit-r-{os.getpid()}", "password": "secret"}).json()
+    # A rider event whose arrival window ENDS before the driver could ever get
+    # them to the destination — genuinely infeasible alongside this driver.
+    d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+    bad_trip = {
+        "id": "me", "family": "You", "role": "rider",
+        "origin": {"lat": 37.7000, "lng": -122.5100, "label": "Far Home"},
+        "destination": PARK,
+        "pickup": {"earliest": f"{d}T07:30:00", "latest": f"{d}T07:31:00"},
+        "arrival": {"earliest": f"{d}T07:32:00", "latest": f"{d}T07:33:00"},
+        "seats": 1,
+    }
+    rider_event = client.post("/events", json={
+        "owner": rider["token"], "days": [], "trip": bad_trip,
+    }).json()
+    resp = client.post("/invite/redeem", json={
+        "owner": rider["token"], "code": code, "my_event_id": rider_event["id"],
+    })
+    assert resp.status_code == 409
+    # Nothing was accepted — the driver has no pending/accepted request from this.
+    assert client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"] == []
+    # And a feasible rider CAN still redeem the same code.
+    good = client.post("/signup", json={"username": f"redeemfit-g-{os.getpid()}", "password": "secret"}).json()
+    good_event = client.post("/events", json={
+        "owner": good["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK, seats=1),
+    }).json()
+    ok = client.post("/invite/redeem", json={
+        "owner": good["token"], "code": code, "my_event_id": good_event["id"],
+    })
+    assert ok.status_code == 200
+    assert ok.json()["accepted"] is True
+
+    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
+    client.delete(f"/events/{rider_event['id']}", params={"owner": rider["token"]})
+    client.delete(f"/events/{good_event['id']}", params={"owner": good["token"]})
 
 
 def test_every_event_gets_a_code_and_redemption_shows_up_for_the_owner():

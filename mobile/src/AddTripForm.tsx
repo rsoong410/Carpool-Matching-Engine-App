@@ -854,6 +854,13 @@ export function AddTripForm({
     return () => { alive = false; };
   }, [reviewing, locked, prefill, owner, pendingHome?.lat, pendingHome?.lng, seats, shareOk]);
 
+  // Redeeming a code, and the real combined route came back genuinely
+  // infeasible (not merely still loading, and not a network error that left
+  // it null) — there's no schedule that seats this rider in the driver's car,
+  // so the join can't go through. Drives both the disabled submit button and
+  // the backend's own hard refusal in redeem_invite.
+  const redeemInfeasible = locked && !!inviteRoutePreview && !inviteRoutePreview.feasible;
+
   // "Confirm & submit" actually posts the event.
   async function confirm() {
     const v = validate();
@@ -980,10 +987,17 @@ export function AddTripForm({
                         }}
                         height={180}
                       />
+                    ) : inviteRoutePreview && !inviteRoutePreview.feasible ? (
+                      <View style={styles.reviewRouteFallback}>
+                        <Text style={styles.reviewRouteFallbackText}>
+                          {inviteRoutePreview.reason ?? "This driver's route can't fit your home and times."}
+                          {'\n\n'}You can't join this ride — try a different driver or ask them to adjust their times.
+                        </Text>
+                      </View>
                     ) : (
                       <View style={styles.reviewRouteFallback}>
                         <Text style={styles.reviewRouteFallbackText}>
-                          {inviteRoutePreview?.reason ?? "Couldn't load the route with this driver — you can still continue."}
+                          Couldn't load the route with this driver — check your connection and try again.
                         </Text>
                       </View>
                     )
@@ -1038,9 +1052,22 @@ export function AddTripForm({
 
           {error && <Text style={styles.error}>{error}</Text>}
 
-          <Pressable onPress={confirm} style={[styles.addBtn, submitting && { opacity: 0.6 }]} disabled={submitting}>
+          {/* Redeeming a code but the combined route came back infeasible —
+              submitting would create a rider event the driver's car can't
+              actually seat, so block it here (the backend refuses too). Only
+              a genuine `feasible: false` blocks; a null preview (network
+              error) still lets them try. */}
+          <Pressable
+            onPress={confirm}
+            style={[styles.addBtn, (submitting || redeemInfeasible) && { opacity: 0.6 }]}
+            disabled={submitting || redeemInfeasible}
+          >
             <Text style={styles.addBtnText}>
-              {submitting ? 'Saving…' : isEditing ? 'Save changes' : 'Confirm & submit'}
+              {submitting
+                ? 'Saving…'
+                : redeemInfeasible
+                ? "Doesn't fit this driver's route"
+                : isEditing ? 'Save changes' : 'Confirm & submit'}
             </Text>
           </Pressable>
           <Pressable onPress={() => setReviewing(false)} style={styles.backBtn}>

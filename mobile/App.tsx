@@ -3145,7 +3145,17 @@ export default function App() {
           await redeemInvite(ownerId, code, created.id);
           setSuccessMessage('Ride accepted!');
         } catch (e) {
-          Alert.alert('Event added', `But redeeming the code failed: ${e instanceof Error ? e.message : String(e)}`);
+          // The rider event was created just to redeem this code (see the
+          // pending-redeem flow) — if the redeem itself is refused (e.g. the
+          // home/times don't fit the driver's car), that event is an orphan
+          // the user never wanted on its own. Remove it so they aren't left
+          // with a stray rider event, and say plainly why the join failed.
+          try {
+            await deleteEvent(ownerId, created.id);
+            setEvents((cur) => cur.filter((ev) => ev.id !== created.id));
+            setSelectedId((cur) => (cur === created.id ? null : cur));
+          } catch { /* leave it if cleanup fails; not worse than before */ }
+          Alert.alert("Couldn't join that ride", e instanceof Error ? e.message : String(e));
         }
       } else if (created.invite_code && created.trip.role === 'driver') {
         const code = created.invite_code;
@@ -3387,36 +3397,21 @@ export default function App() {
     );
   }
 
-  /** Driver's whole-ride cancel — every currently accepted rider at once,
-   * each notified the same way a single removal already is. The rider-side
-   * "Cancel this ride" only ever affects the ONE rider doing it (their own
-   * event); this is the symmetric driver action, so a driver isn't stuck
-   * removing riders one at a time (or worse, with no way to back out of
-   * driving at all) when their own plans change.
-   *
-   * With zero riders there's nothing to drop — "cancel" here means giving up
-   * the drive entirely, so it removes the event itself (closing the detail
-   * sheet, since the event it was showing no longer exists). */
+  /** Driver's whole-ride cancel — gives up the drive entirely: drops every
+   * currently accepted rider (each notified the same way a single removal
+   * already is) AND removes the event itself, then closes the detail sheet.
+   * The rider-side "Cancel this ride" only ever affects the ONE rider doing
+   * it (their own event); this is the symmetric driver action. Previously it
+   * only dropped the riders and left the now-empty event still sitting there,
+   * which read as "it didn't actually cancel the ride." */
   function cancelAllRiders(event: EventOut) {
     const n = event.your_carpool?.riders.length ?? 0;
-    if (n === 0) {
-      Alert.alert(
-        'Cancel this ride?',
-        'This removes the event. This cannot be undone.',
-        [
-          { text: 'Keep it', style: 'cancel' },
-          {
-            text: 'Cancel ride',
-            style: 'destructive',
-            onPress: () => { doRemoveEvent(event.id); setDetail(null); },
-          },
-        ],
-      );
-      return;
-    }
+    const body = n === 0
+      ? 'This removes the event. This cannot be undone.'
+      : `This drops all ${n} rider${n === 1 ? '' : 's'} from your car and lets each of them know — they'll need to pick another driver — then removes the event. This cannot be undone.`;
     Alert.alert(
       'Cancel this ride?',
-      `This drops all ${n} rider${n === 1 ? '' : 's'} from your car and lets each of them know — they'll need to pick another driver. This cannot be undone.`,
+      body,
       [
         { text: 'Keep it', style: 'cancel' },
         { text: 'Cancel ride', style: 'destructive', onPress: () => doCancelAllRiders(event) },
@@ -3428,7 +3423,14 @@ export default function App() {
     if (!ownerId) return;
     const requestIds = Object.values(event.accepted_request_ids);
     await withBusyOverlay(async () => {
+      // Notify + drop every accepted rider first, THEN delete the event, so
+      // each rider gets the "your ride was cancelled" notice (deleting the
+      // event out from under a live request wouldn't reliably reach them).
       await Promise.all(requestIds.map((rid) => cancelRequest(ownerId, rid)));
+      await deleteEvent(ownerId, event.id);
+      setEvents((cur) => cur.filter((e) => e.id !== event.id));
+      setSelectedId((cur) => (cur === event.id ? null : cur));
+      setDetail(null);
       await refresh(ownerId);
     });
   }

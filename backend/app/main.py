@@ -1515,6 +1515,31 @@ def redeem_invite(body: RedeemInviteBody) -> RedeemInviteResponse:
         raise HTTPException(400, "redeeming a driver's code requires one of your rider events")
     if target_owner == body.owner:
         raise HTTPException(400, "that's your own invite code")
+    # Re-validate that this rider actually fits the driver's car alongside
+    # everyone already accepted — the SAME feasibility gate the normal accept
+    # path runs (see respond_request). Redeeming auto-accepts, so skipping this
+    # produced a genuinely broken state: when the redeemer's home/time couldn't
+    # be worked into the driver's route, the matcher (unable to seat everyone)
+    # silently dropped the redeemer from the confirmed car — leaving them
+    # looking at the driver's OTHER rider as if it were their own ride, able to
+    # cancel/modify a trip they were never actually in. Refuse up front instead,
+    # matching the "no departure time fits…" the redeem preview already showed.
+    #
+    # Use db.get_event(target_id), NOT the `target_trip` from
+    # get_event_by_invite_code: the latter returns the raw stored datetimes,
+    # while get_event normalizes a recurring event's dates to the shared anchor
+    # day the rest of the app (and my_trip, fetched the same way) uses. Mixing
+    # the two put the driver on a different calendar day than the rider and made
+    # every recurring redeem look infeasible.
+    driver_ev_norm = db.get_event(target_id)
+    driver_trip = _named(target_owner, driver_ev_norm[2]) if driver_ev_norm else _named(target_owner, target_trip)
+    current = _riders_from_requests(db.requests_by_driver_event(target_id, "accepted"))
+    if _fits_with_current(driver_trip, current, _named(my_owner, my_trip)) is None:
+        raise HTTPException(
+            409,
+            "your home and times don't fit this driver's route — there's no "
+            "schedule that still picks everyone up in their window",
+        )
     rider_event_id, driver_event_id, initiated_by = body.my_event_id, target_id, "rider"
     rid = _create_request_checked(
         body.owner, rider_event_id, driver_event_id, initiated_by, body.message, via_invite_code=code,
