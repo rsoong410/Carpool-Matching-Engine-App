@@ -17,6 +17,7 @@ import {
   CandidateDriver,
   ChatSummary,
   DoneConfirmation,
+  EditNotice,
   EventOut,
   FindMatchResponse,
   InvitePreview,
@@ -280,6 +281,24 @@ export async function getDoneConfirmations(owner: string): Promise<DoneConfirmat
 /** Dismiss a "ride done?" prompt without marking your own side done. */
 export async function dismissDoneNotice(owner: string, requestId: string): Promise<void> {
   const res = await fetch(`${BASE_URL}/requests/${requestId}/dismiss-done-notice`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner }),
+  });
+  if (!res.ok) throw new Error(`Dismissing notice failed (${res.status})`);
+}
+
+/** "This ride's details changed" prompts waiting on me, one per linked ride
+ * (see EditNotice's docstring). */
+export async function getEditNotices(owner: string): Promise<EditNotice[]> {
+  const res = await fetch(`${BASE_URL}/requests/edit-notices?owner=${encodeURIComponent(owner)}`);
+  if (!res.ok) throw new Error(`Loading edit notices failed (${res.status})`);
+  return (await res.json()) as EditNotice[];
+}
+
+/** Dismiss a "this ride changed" notice. */
+export async function dismissEditNotice(owner: string, requestId: string): Promise<void> {
+  const res = await fetch(`${BASE_URL}/requests/${requestId}/dismiss-edit-notice`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ owner }),

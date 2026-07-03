@@ -2072,6 +2072,51 @@ def test_done_confirmation_is_per_ride_never_a_group_cascade():
         client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
 
 
+def test_editing_a_confirmed_event_notifies_the_counterpart():
+    """Editing your own event (e.g. changing seats) flags the linked
+    accepted request so the counterpart gets an "this ride changed" notice —
+    never the other direction (editing doesn't notify yourself), and
+    dismissing clears it without touching either side's actual event."""
+    drv = client.post("/signup", json={"username": f"editnotif-d-{os.getpid()}", "password": "secret"}).json()
+    drv_event = client.post("/events", json={
+        "owner": drv["token"], "days": [],
+        "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
+    }).json()
+    rdr = client.post("/signup", json={"username": f"editnotif-r-{os.getpid()}", "password": "secret"}).json()
+    rider_event = client.post("/events", json={
+        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK),
+    }).json()
+    client.post("/requests", json={
+        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
+    })
+    req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
+    client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
+
+    # No notice yet — nothing has been edited.
+    assert client.get("/requests/edit-notices", params={"owner": rdr["token"]}).json() == []
+
+    # Driver edits their own event (fewer seats).
+    new_trip = _me("driver", 37.7560, -122.4290, PARK, seats=1)
+    client.put(f"/events/{drv_event['id']}", json={"owner": drv["token"], "days": [], "trip": new_trip})
+
+    # The RIDER gets notified; the driver (who made the edit) does not.
+    rider_notices = client.get("/requests/edit-notices", params={"owner": rdr["token"]}).json()
+    assert len(rider_notices) == 1
+    assert rider_notices[0]["counterpart_username"] == drv["username"]
+    assert rider_notices[0]["my_event_id"] == rider_event["id"]
+    assert client.get("/requests/edit-notices", params={"owner": drv["token"]}).json() == []
+
+    # Dismissing clears it without touching either event.
+    dismiss = client.post(f"/requests/{req_id}/dismiss-edit-notice", json={"owner": rdr["token"]})
+    assert dismiss.status_code == 200
+    assert client.get("/requests/edit-notices", params={"owner": rdr["token"]}).json() == []
+    rider_after = client.get("/events", params={"owner": rdr["token"]}).json()["events"][0]
+    assert rider_after["your_carpool"]["driver"]["seats"] == 1  # the actual edit is still live
+
+    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
+    client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
+
+
 def test_route_between_arbitrary_points_needs_no_saved_event():
     """/route-between computes a route for two raw coordinates — used by the
     new-event form's Confirm/Review screen, before the event is even saved."""

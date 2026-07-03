@@ -311,3 +311,12 @@ export interface DoneConfirmation {
   my_event_id: string; // pass to markEventCompleted to confirm
   counterpart_username: string | null;
 }
+
+/** "This ride's details changed" — the counterpart edited their linked
+ * event (new time, fewer seats, different destination, ...). One entry per
+ * linked ride, same never-a-cascade shape as DoneConfirmation. */
+export interface EditNotice {
+  request_id: string;
+  my_event_id: string;
+  counterpart_username: string | null;
+}

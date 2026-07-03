@@ -1014,14 +1014,23 @@ def update_event(event_id: str, req: UpdateEventRequest) -> EventOut:
     feasibility against the EDITED trip, so an edit that breaks a previously
     feasible pairing simply stops showing a route rather than needing any
     cleanup here.
+
+    Also flags every currently-accepted request linking this event so the
+    COUNTERPART gets a "this ride's details changed" notice (see
+    `GET /requests/edit-notices`) — the underlying data was already live for
+    them on their next fetch either way (this event is always re-read fresh),
+    but nothing surfaced the fact that something actually changed unless they
+    happened to reopen it and compare against memory.
     """
     ev = db.get_event(event_id)
     if ev is None or ev[0] != req.owner:
         raise HTTPException(404, "no such event for this owner")
+    role = "driver" if ev[2].role == Role.DRIVER else "rider"
     family = db.get_username(req.owner) or req.trip.family
     trip = req.trip.model_copy(update={"id": event_id, "family": family})
     if not db.update_event(req.owner, event_id, req.days, trip, req.is_private):
         raise HTTPException(404, "no such event for this owner")
+    db.mark_requests_edited_for_event(event_id, role)
     return _event_out(event_id, req.owner, req.days, trip)
 
 
@@ -1102,6 +1111,44 @@ class DismissDoneNoticeRequest(BaseModel):
 def dismiss_done_notice(request_id: str, body: DismissDoneNoticeRequest) -> dict[str, bool]:
     """Clear a "ride done?" prompt without marking your own side done."""
     ok = db.dismiss_done_notice(request_id, body.owner)
+    if not ok:
+        raise HTTPException(404, "no such request for this owner")
+    return {"ok": True}
+
+
+class EditNotice(BaseModel):
+    """A "this ride's details changed" prompt — the counterpart edited their
+    linked event (new time, fewer seats, different destination, ...)."""
+
+    request_id: str
+    my_event_id: str  # whichever of MY events this accepted request links
+    counterpart_username: str | None = None
+
+
+@app.get("/requests/edit-notices", response_model=list[EditNotice])
+def get_edit_notices(owner: str) -> list[EditNotice]:
+    """Rides where the COUNTERPART just edited their own linked event and
+    `owner` hasn't dismissed the notice yet — one entry per linked ride."""
+    out = []
+    for r in db.edit_notices_for(owner):
+        is_driver = r["driver_owner"] == owner
+        my_event_id = r["driver_event_id"] if is_driver else r["rider_event_id"]
+        counterpart_owner = r["rider_owner"] if is_driver else r["driver_owner"]
+        out.append(EditNotice(
+            request_id=r["id"], my_event_id=my_event_id,
+            counterpart_username=db.get_username(counterpart_owner),
+        ))
+    return out
+
+
+class DismissEditNoticeRequest(BaseModel):
+    owner: str
+
+
+@app.post("/requests/{request_id}/dismiss-edit-notice")
+def dismiss_edit_notice(request_id: str, body: DismissEditNoticeRequest) -> dict[str, bool]:
+    """Clear a "this ride changed" notice."""
+    ok = db.dismiss_edit_notice(request_id, body.owner)
     if not ok:
         raise HTTPException(404, "no such request for this owner")
     return {"ok": True}

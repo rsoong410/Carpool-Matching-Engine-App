@@ -166,6 +166,16 @@ def init_db() -> None:
             conn.execute("ALTER TABLE requests ADD COLUMN rider_marked_done INTEGER NOT NULL DEFAULT 0")
         if "done_notice_dismissed_by" not in cols:
             conn.execute("ALTER TABLE requests ADD COLUMN done_notice_dismissed_by TEXT")
+        # Migration: "this event changed" notices — same shape/reasoning as
+        # the done-confirmation flags above (per-owner, never a cascade):
+        # editing your own event just flags the linked accepted request(s)
+        # so the COUNTERPART finds out their ride's details may have moved
+        # (new time, fewer seats, etc.) instead of silently going stale on
+        # their end until they happen to reopen it.
+        if "driver_edited" not in cols:
+            conn.execute("ALTER TABLE requests ADD COLUMN driver_edited INTEGER NOT NULL DEFAULT 0")
+        if "rider_edited" not in cols:
+            conn.execute("ALTER TABLE requests ADD COLUMN rider_edited INTEGER NOT NULL DEFAULT 0")
         # Chat: one message per row, threaded by the request it belongs to (so a
         # rider↔driver conversation works both while pending and once accepted).
         conn.execute(
@@ -980,6 +990,67 @@ def mark_requests_done_for_event(event_id: str, role: str) -> None:
             (event_id,),
         )
         conn.commit()
+    finally:
+        conn.close()
+
+
+def mark_requests_edited_for_event(event_id: str, role: str) -> None:
+    """Record that `event_id`'s owner just edited it, on every currently-
+    accepted request linking it — so the counterpart(s) can be notified
+    their ride's details may have changed. Same reasoning/shape as
+    `mark_requests_done_for_event`: per-owner, informational only, never a
+    cascade — editing your own event never touches the other party's event
+    or the request's `status`."""
+    conn = _connect()
+    try:
+        col = "driver_edited" if role == "driver" else "rider_edited"
+        event_col = "driver_event_id" if role == "driver" else "rider_event_id"
+        conn.execute(
+            f"UPDATE requests SET {col} = 1 WHERE {event_col} = ? AND status = 'accepted'",
+            (event_id,),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def edit_notices_for(owner: str) -> list[sqlite3.Row]:
+    """Accepted requests where the COUNTERPART just edited their linked
+    event and `owner` hasn't dismissed the notice yet — "this ride's
+    details may have changed" prompts, one per linked ride, same
+    never-a-cascade shape as `done_confirmations_for`."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            """SELECT * FROM requests
+               WHERE status = 'accepted'
+                 AND (
+                   (driver_owner = ? AND rider_edited = 1)
+                   OR (rider_owner = ? AND driver_edited = 1)
+                 )""",
+            (owner, owner),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def dismiss_edit_notice(request_id: str, owner: str) -> bool:
+    """Clear a "this ride changed" notice by resetting the edited flag on
+    the OTHER side of the row (the one that triggered `owner`'s notice) —
+    unlike `dismiss_done_notice`, there's no separate durable record worth
+    keeping here, so clearing the flag itself both dismisses the current
+    notice and lets a LATER edit raise a fresh one."""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """UPDATE requests SET
+                   driver_edited = CASE WHEN rider_owner = ? THEN 0 ELSE driver_edited END,
+                   rider_edited = CASE WHEN driver_owner = ? THEN 0 ELSE rider_edited END
+               WHERE id = ? AND (rider_owner = ? OR driver_owner = ?)""",
+            (owner, owner, request_id, owner, owner),
+        )
+        conn.commit()
+        return cur.rowcount > 0
     finally:
         conn.close()
 

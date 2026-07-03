@@ -43,10 +43,12 @@ import {
   deleteAccount,
   deleteEvent,
   dismissDoneNotice,
+  dismissEditNotice,
   dismissRequest,
   getCandidates,
   getChats,
   getDoneConfirmations,
+  getEditNotices,
   getMultiPreview,
   getProfile,
   getPreviewRoute,
@@ -93,6 +95,7 @@ import {
   ChatSummary,
   ContactOut,
   DoneConfirmation,
+  EditNotice,
   EventOut,
   InvitePreview,
   MultiPreview,
@@ -865,6 +868,7 @@ function MultiRiderPreview({
   driverEventId,
   meId,
   members,
+  showRoutePreview = true,
   onRefresh,
   onDone,
 }: {
@@ -872,6 +876,13 @@ function MultiRiderPreview({
   driverEventId: string;
   meId: string;
   members: PreviewMember[]; // accepted riders + pending requests for this driver event
+  // False when EVERY member is already accepted — the confirmed-carpool
+  // block elsewhere on this screen already shows the real route/itinerary
+  // for that exact same set of people, so rendering it again here would
+  // just be a duplicate. The reorder list + Save button below are still
+  // useful in that case (this is the only place to reorder pickups), just
+  // not a second copy of the map/timeline.
+  showRoutePreview?: boolean;
   onRefresh: () => void;  // a saved reorder changed the confirmed itinerary
   onDone: () => void;     // saved successfully — close out of this event
 }) {
@@ -1005,32 +1016,38 @@ function MultiRiderPreview({
       )}
       {preview && preview.feasible && preview.carpool && (
         <View style={state === 'loading' ? { opacity: 0.5 } : undefined}>
-          <Text style={styles.previewEta}>
-            {preview.carpool.estimated_arrival
-              ? `Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
-              : ''}
-            {preview.carpool.total_detour_minutes != null
-              ? ` · +${Math.round(preview.carpool.total_detour_minutes)} min detour`
-              : ''}
-          </Text>
-          <View style={styles.previewMap}>
-            <CarpoolMap
-              trips={[preview.carpool.driver, ...preview.carpool.riders]}
-              carpools={[preview.carpool]}
-              meId={meId}
-              selectedId={null}
-              onSelect={() => {}}
-              height={200}
-            />
-          </View>
-          <Timeline timeline={preview.carpool.timeline} />
+          {showRoutePreview && (
+            <>
+              <Text style={styles.previewEta}>
+                {preview.carpool.estimated_arrival
+                  ? `Combined ETA ${hhmmRange(preview.carpool.estimated_arrival, preview.carpool.estimated_arrival_latest)}`
+                  : ''}
+                {preview.carpool.total_detour_minutes != null
+                  ? ` · +${Math.round(preview.carpool.total_detour_minutes)} min detour`
+                  : ''}
+              </Text>
+              <View style={styles.previewMap}>
+                <CarpoolMap
+                  trips={[preview.carpool.driver, ...preview.carpool.riders]}
+                  carpools={[preview.carpool]}
+                  meId={meId}
+                  selectedId={null}
+                  onSelect={() => {}}
+                  height={200}
+                />
+              </View>
+              <Timeline timeline={preview.carpool.timeline} />
+            </>
+          )}
           {allAccepted && (
             <Pressable
               onPress={confirmSave}
               disabled={saving || done || state === 'loading'}
-              style={[styles.button, styles.saveOrderBtn, { marginTop: 8 }, (saving || done) && { opacity: 0.85 }]}
+              style={[styles.nudgeBtn, styles.saveOrderBtnSubtle, { marginTop: 8 }, (saving || done) && { opacity: 0.7 }]}
             >
-              <Text style={styles.buttonText}>{done ? '✓ Done' : saving ? 'Saving…' : 'Save this order'}</Text>
+              <Text style={[styles.nudgeBtnText, styles.saveOrderBtnSubtleText]}>
+                {done ? '✓ Done' : saving ? 'Saving…' : 'Save this order'}
+              </Text>
             </Pressable>
           )}
         </View>
@@ -1217,6 +1234,8 @@ function DriverPicker({
   onCreateOneTime,
   onClose,
   viewerHome = null,
+  myPhoto = null,
+  myAvatar = null,
 }: {
   event: EventOut | null;
   owner: string | null;
@@ -1233,6 +1252,8 @@ function DriverPicker({
   onCreateOneTime?: (candidate: CandidateDriver) => void;
   onClose: () => void;
   viewerHome?: { lat: number; lng: number; label?: string } | null;
+  myPhoto?: string | null;
+  myAvatar?: string | null;
 }) {
   const [confirm, setConfirm] = useState<CandidateDriver | null>(null);
   // The chosen route enriched with real road geometry (fetched on confirm).
@@ -1289,29 +1310,46 @@ function DriverPicker({
             </Pressable>
           </View>
 
-          {confirm ? (
+          {confirm ? (() => {
+            const confirmPhotos: Record<string, string | undefined> = {
+              ...(confirm.contact?.photo_base64 ? { [confirm.driver_event_id]: confirm.contact.photo_base64 } : {}),
+              ...(myPhoto ? { [event.trip.id]: myPhoto } : {}),
+            };
+            const confirmAvatars: Record<string, string | undefined> = {
+              ...(confirm.contact?.avatar_emoji ? { [confirm.driver_event_id]: confirm.contact.avatar_emoji } : {}),
+              ...(myAvatar ? { [event.trip.id]: myAvatar } : {}),
+            };
+            return (
             <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
-              {confirm.contact?.photo_base64 ? (
-                <Image
-                  source={{ uri: `data:image/jpeg;base64,${confirm.contact.photo_base64}` }}
-                  style={styles.candAvatar}
-                />
-              ) : confirm.contact?.avatar_emoji ? (
-                <View style={[styles.candAvatar, styles.memberAvatarEmojiWrap, { borderRadius: 24 }]}>
-                  <Text style={[styles.memberAvatarEmoji, { fontSize: 24 }]}>{confirm.contact.avatar_emoji}</Text>
-                </View>
-              ) : null}
-              <Pressable onPress={() => setViewing(confirm)}>
-                <Text style={styles.candName}>
-                  {personIcon} {fullName(confirm.contact ?? { first_name: null, last_name: null }) ?? confirm.driver_username ?? 'Person'} ›
+              {/* Same compact-card language as Confirm/invite-preview
+                  screens, with the avatar folded INTO the card instead of
+                  floating alone above it. */}
+              <View style={styles.tripSummaryCard}>
+                <Pressable
+                  onPress={() => setViewing(confirm)}
+                  style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}
+                >
+                  {confirm.contact?.photo_base64 ? (
+                    <Image
+                      source={{ uri: `data:image/jpeg;base64,${confirm.contact.photo_base64}` }}
+                      style={styles.tripSummaryAvatar}
+                    />
+                  ) : confirm.contact?.avatar_emoji ? (
+                    <View style={[styles.tripSummaryAvatar, styles.memberAvatarEmojiWrap]}>
+                      <Text style={styles.memberAvatarEmoji}>{confirm.contact.avatar_emoji}</Text>
+                    </View>
+                  ) : null}
+                  <Text style={styles.tripSummaryTitle}>
+                    {personIcon} {fullName(confirm.contact ?? { first_name: null, last_name: null }) ?? confirm.driver_username ?? 'Person'} ›
+                  </Text>
+                </Pressable>
+                <Text style={styles.tripSummaryLine}>
+                  {confirm.added_minutes != null ? `+${Math.round(confirm.added_minutes)} min detour` : ''}
+                  {confirm.preview_carpool?.estimated_arrival
+                    ? ` · ETA ${hhmm(confirm.preview_carpool.estimated_arrival)}`
+                    : ''}
                 </Text>
-              </Pressable>
-              <Text style={styles.candMeta}>
-                {confirm.added_minutes != null ? `+${Math.round(confirm.added_minutes)} min detour` : ''}
-                {confirm.preview_carpool?.estimated_arrival
-                  ? ` · ETA ${hhmm(confirm.preview_carpool.estimated_arrival)}`
-                  : ''}
-              </Text>
+              </View>
               {confirm.preview_carpool && (
                 <>
                   <Text style={styles.sectionTitle}>
@@ -1334,6 +1372,8 @@ function DriverPicker({
                           meId={event.trip.id}
                           selectedId={null}
                           onSelect={() => {}}
+                          photosById={confirmPhotos}
+                          avatarsById={confirmAvatars}
                           height={200}
                         />
                       </View>
@@ -1366,7 +1406,8 @@ function DriverPicker({
                 </Text>
               </Pressable>
             </ScrollView>
-          ) : (
+            );
+          })() : (
             <>
               <Text style={styles.pickerSub}>
                 To {event.trip.destination.label} · {invite ? 'riders' : 'drivers'} going your way, least detour first.
@@ -2356,6 +2397,9 @@ function EventDetailBody({
               driverEventId={event.id}
               meId={event.trip.id}
               members={previewMembers}
+              // All-accepted case: the confirmed-carpool block above already
+              // shows this exact car's real route/itinerary — don't repeat it.
+              showRoutePreview={previewMembers.some((m) => m.status === 'pending')}
               onRefresh={onRefresh}
               onDone={onDone}
             />
@@ -2503,6 +2547,9 @@ export default function App() {
   const [notices, setNotices] = useState<RequestOut[]>([]);
   // "They marked it done — you too?" prompts, one per linked ride.
   const [doneConfirmations, setDoneConfirmations] = useState<DoneConfirmation[]>([]);
+  // "This ride's details changed" prompts (the counterpart edited their
+  // linked event), one per linked ride.
+  const [editNotices, setEditNotices] = useState<EditNotice[]>([]);
 
   // Redeeming a driver's invite code (only drivers share codes). Always
   // creates a FRESH rider event prefilled from the driver's trip — see
@@ -2628,12 +2675,13 @@ export default function App() {
   // without a manual refresh (Expo Go has no easy push, so we poll).
   async function refresh(uid: string, opts: { initial?: boolean } = {}) {
     try {
-      const [evs, reqs, cancels, inbox, doneConfirms] = await Promise.all([
+      const [evs, reqs, cancels, inbox, doneConfirms, editNotifs] = await Promise.all([
         listEvents(uid),
         incomingRequests(uid),
         incomingRequests(uid, 'cancelled'),
         getChats(uid),
         getDoneConfirmations(uid),
+        getEditNotices(uid),
       ]);
       // Drop anything this device JUST deleted locally but a stale in-flight
       // poll (started before the delete) still thinks exists — and forget
@@ -2660,6 +2708,7 @@ export default function App() {
       setIncoming(reqs);
       setNotices(cancels);
       setDoneConfirmations(doneConfirms);
+      setEditNotices(editNotifs);
       setChats(inbox.chats);
       setTotalUnread(inbox.total_unread);
       // Default to whichever event actually shows FIRST on screen (soonest
@@ -3368,6 +3417,18 @@ export default function App() {
     }
   }
 
+  // Purely informational — unlike done-confirmations there's no matching
+  // action to take on my own side, just acknowledging I saw it.
+  async function dismissEditNoticeHandler(requestId: string) {
+    if (!ownerId) return;
+    setEditNotices((cur) => cur.filter((n) => n.request_id !== requestId));
+    try {
+      await dismissEditNotice(ownerId, requestId);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function respondToRequest(requestId: string, decision: 'accept' | 'decline') {
     if (!ownerId) return;
     setRespondingId(requestId);
@@ -3529,6 +3590,23 @@ export default function App() {
                 onRespond={(d) => respondToRequest(r.id, d)}
                 onOpen={() => setDetail({ kind: 'request', request: r })}
               />
+            ))}
+          </View>
+        )}
+
+        {editNotices.length > 0 && (
+          <View style={{ marginBottom: 4 }}>
+            {editNotices.map((n) => (
+              <View key={n.request_id} style={styles.editNoticeCard}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.editNoticeText} numberOfLines={2}>
+                    {n.counterpart_username ?? 'Someone'} changed their event — your ride's details may have moved.
+                  </Text>
+                </View>
+                <Pressable onPress={() => dismissEditNoticeHandler(n.request_id)} hitSlop={8} style={styles.removeBtn}>
+                  <Text style={styles.removeText}>✕</Text>
+                </Pressable>
+              </View>
             ))}
           </View>
         )}
@@ -3782,6 +3860,8 @@ export default function App() {
         onCreateOneTime={createOneTimeFromDifferentDay}
         onClose={() => setPicking(null)}
         viewerHome={home}
+        myPhoto={profile?.photo_base64 ?? null}
+        myAvatar={profile?.avatar_emoji ?? null}
       />
 
       {formVisible && ownerId && (
@@ -3857,6 +3937,8 @@ const styles = StyleSheet.create({
   nudgeBtnSent: { borderColor: '#16a34a', backgroundColor: '#f0fdf4' },
   nudgeBtnText: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   nudgeBtnTextSent: { color: '#15803d' },
+  saveOrderBtnSubtle: { borderColor: '#16a34a' },
+  saveOrderBtnSubtleText: { color: '#15803d' },
   pastEventRow: {
     flexDirection: 'row', alignItems: 'center', paddingVertical: 12,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9', gap: 12,
@@ -4031,7 +4113,9 @@ const styles = StyleSheet.create({
     backgroundColor: '#eef2ff', borderRadius: 14, padding: 18,
     borderWidth: 1, borderColor: '#c7d2fe', marginBottom: 4,
   },
+  tripSummaryTitle: { fontSize: 17, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#3730a3' },
   tripSummaryLine: { fontSize: 15, color: '#4338ca', marginTop: 4, lineHeight: 21 },
+  tripSummaryAvatar: { width: 40, height: 40, borderRadius: 20 },
   editEventBtn: { alignSelf: 'flex-end', marginTop: 10 },
   editEventBtnText: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   detailStatus: { marginTop: 14, borderWidth: 1, borderRadius: 10, padding: 12 },
@@ -4163,6 +4247,14 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#fed7aa',
   },
   noticeText: { fontSize: 13, color: '#9a3412', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  // Distinct blue (not the cancellation notice's amber) — "something
+  // changed," not "something ended."
+  editNoticeCard: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    backgroundColor: '#eef2ff', borderRadius: 16, padding: 14, marginBottom: 8,
+    borderWidth: 1, borderColor: '#c7d2fe',
+  },
+  editNoticeText: { fontSize: 13, color: '#3730a3', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
 
   // Deliberately neutral, not green — this is a plain question ("is it done
   // for you too?"), not good news to celebrate; the one green accent is the
