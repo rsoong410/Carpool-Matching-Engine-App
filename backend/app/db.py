@@ -260,6 +260,29 @@ def init_db() -> None:
                    created_at   TEXT NOT NULL
                )"""
         )
+        # Friends: a bidirectional relationship, invited via the same
+        # code/link mechanism as everything else (see `_new_invite_code`).
+        # Stored with owner_a < owner_b so each pair has exactly one row
+        # regardless of who invited whom — `add_friendship` sorts before
+        # inserting, so lookups never have to check both orderings.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS friendships (
+                   owner_a    TEXT NOT NULL,
+                   owner_b    TEXT NOT NULL,
+                   created_at TEXT NOT NULL,
+                   PRIMARY KEY (owner_a, owner_b)
+               )"""
+        )
+        # A minted, not-yet-redeemed friend invite code. One row per code;
+        # redeeming it creates a friendship and the code is consumed (deleted)
+        # so it can't be reused by a second person.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS friend_invites (
+                   code       TEXT PRIMARY KEY,
+                   owner      TEXT NOT NULL,
+                   created_at TEXT NOT NULL
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -420,12 +443,22 @@ def reseed_pool(pool: list[Trip]) -> None:
         conn.close()
 
 
-def _new_invite_code(conn: sqlite3.Connection) -> str:
-    """A short, unique, human-shareable code (6 uppercase letters/digits)."""
+def _new_invite_code(conn: sqlite3.Connection, table: str = "events", column: str = "invite_code") -> str:
+    """A short, unique, human-shareable code (6 uppercase letters/digits).
+
+    Generalized from an events-only helper: groups, friend invites, and group
+    events all need their OWN uniqueness scope (a group's code and a friend
+    invite's code can coincidentally collide with each other without being a
+    real problem — they're looked up in different tables — but two rows in the
+    SAME table must never collide). `table`/`column` are always literal
+    strings from this module's own call sites, never user input, so
+    f-string interpolation into the query here is safe.
+    """
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O/1/I — easy to read aloud
     while True:
         code = "".join(secrets.choice(alphabet) for _ in range(6))
-        if conn.execute("SELECT 1 FROM events WHERE invite_code = ?", (code,)).fetchone() is None:
+        exists = conn.execute(f"SELECT 1 FROM {table} WHERE {column} = ?", (code,)).fetchone()  # noqa: S608
+        if exists is None:
             return code
 
 
@@ -1420,3 +1453,102 @@ def events_excluding_owner(owner: str) -> list[tuple[str, str, Trip]]:
     finally:
         conn.close()
     return [(r["id"], r["owner"], Trip.model_validate_json(r["trip_json"])) for r in rows]
+
+
+# --- Friends ----------------------------------------------------------------
+# A bidirectional relationship, invited via the same code/link mechanism as
+# everything else. No carpool/matching logic keys off friendship directly —
+# it's a faster way to find someone to invite to a group or event than typing
+# a raw code, nothing more.
+
+def _friend_pair(a: str, b: str) -> tuple[str, str]:
+    """Sort a friendship pair so each (a, b) has exactly one row regardless of
+    who invited whom — every read/write goes through this so lookups never
+    have to check both orderings."""
+    return (a, b) if a < b else (b, a)
+
+
+def create_friend_invite(owner: str) -> str:
+    """Mint a fresh, single-use invite code for `owner` to share."""
+    conn = _connect()
+    try:
+        code = _new_invite_code(conn, table="friend_invites", column="code")
+        conn.execute(
+            "INSERT INTO friend_invites (code, owner, created_at) VALUES (?,?,?)",
+            (code, owner, datetime.now().isoformat()),
+        )
+        conn.commit()
+        return code
+    finally:
+        conn.close()
+
+
+def get_friend_invite(code: str) -> str | None:
+    """The inviter's owner id for a not-yet-redeemed friend code, or None."""
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT owner FROM friend_invites WHERE code = ?", (code,)).fetchone()
+    finally:
+        conn.close()
+    return row["owner"] if row else None
+
+
+def redeem_friend_invite(code: str, redeemer: str) -> str | None:
+    """Consume a friend invite code: create the friendship and delete the code
+    so it can't be redeemed a second time. Returns the inviter's owner id, or
+    None if the code doesn't exist. Rejects redeeming your own code (same
+    "that's your own code" rule as event invites) by returning None — the
+    caller (main.py) turns that into the same 400 the event-invite path uses.
+    """
+    conn = _connect()
+    try:
+        row = conn.execute("SELECT owner FROM friend_invites WHERE code = ?", (code,)).fetchone()
+        if row is None or row["owner"] == redeemer:
+            return None
+        inviter = row["owner"]
+        a, b = _friend_pair(inviter, redeemer)
+        conn.execute(
+            "INSERT OR IGNORE INTO friendships (owner_a, owner_b, created_at) VALUES (?,?,?)",
+            (a, b, datetime.now().isoformat()),
+        )
+        conn.execute("DELETE FROM friend_invites WHERE code = ?", (code,))
+        conn.commit()
+        return inviter
+    finally:
+        conn.close()
+
+
+def list_friends(owner: str) -> list[str]:
+    """Every owner id `owner` is friends with, either side of the pair."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            "SELECT owner_a, owner_b FROM friendships WHERE owner_a = ? OR owner_b = ?",
+            (owner, owner),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [r["owner_b"] if r["owner_a"] == owner else r["owner_a"] for r in rows]
+
+
+def are_friends(a: str, b: str) -> bool:
+    conn = _connect()
+    try:
+        pa, pb = _friend_pair(a, b)
+        row = conn.execute(
+            "SELECT 1 FROM friendships WHERE owner_a = ? AND owner_b = ?", (pa, pb)
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def remove_friendship(a: str, b: str) -> bool:
+    conn = _connect()
+    try:
+        pa, pb = _friend_pair(a, b)
+        cur = conn.execute("DELETE FROM friendships WHERE owner_a = ? AND owner_b = ?", (pa, pb))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()

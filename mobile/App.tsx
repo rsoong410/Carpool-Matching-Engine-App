@@ -54,11 +54,15 @@ import {
   getRequestDetail,
   getRiderCandidates,
   incomingRequests,
+  inviteFriend,
   listEvents,
+  listFriends,
   postLocation,
   previewInvite,
   rateDriver,
+  redeemFriend,
   redeemInvite,
+  removeFriend,
   markEventCompleted,
   reorderPickups,
   respondRequest,
@@ -71,6 +75,7 @@ import { CarpoolMap } from './src/CarpoolMap';
 import { ChatListModal } from './src/ChatListModal';
 import { ChatModal } from './src/ChatModal';
 import { isConfirmedEvent, scheduleLines } from './src/eventStatus';
+import { FriendsTab } from './src/FriendsTab';
 import { LoginScreen } from './src/LoginScreen';
 import { PeopleContext, PeopleLooks } from './src/people';
 import { ProfileScreen } from './src/ProfileScreen';
@@ -97,6 +102,7 @@ import {
   DoneConfirmation,
   EditNotice,
   EventOut,
+  Friend,
   InvitePreview,
   MultiPreview,
   OutgoingRequest,
@@ -2672,8 +2678,10 @@ export default function App() {
 
   const [detail, setDetail] = useState<Detail | null>(null);
   const [focusToken, setFocusToken] = useState<string | null>(null);
-  // Bottom tab: the main Events list/map, or the Calendar month view.
-  const [activeTab, setActiveTab] = useState<'events' | 'calendar'>('events');
+  // Bottom tab: the main Events list/map, the Calendar month view, Friends, or Groups.
+  const [activeTab, setActiveTab] = useState<'events' | 'calendar' | 'friends' | 'groups'>('events');
+  const [friends, setFriends] = useState<Friend[]>([]);
+  const [friendsLoading, setFriendsLoading] = useState(false);
 
   // The people picker — a rider choosing a driver, or a driver inviting a rider.
   const [picking, setPicking] = useState<EventOut | null>(null);
@@ -2928,6 +2936,37 @@ export default function App() {
       .catch(() => {/* offline / no profile yet — fall back to local home */});
   }, [token]);
 
+  // Friends: loaded once at login (like the profile) and refreshed whenever
+  // the Friends tab is opened, so invites/removals made elsewhere (or on
+  // another device) show up without a manual pull-to-refresh.
+  async function loadFriends(owner: string) {
+    setFriendsLoading(true);
+    try {
+      setFriends(await listFriends(owner));
+    } catch {
+      /* offline — keep showing whatever we already had */
+    } finally {
+      setFriendsLoading(false);
+    }
+  }
+  useEffect(() => {
+    if (token) loadFriends(token);
+  }, [token]);
+  async function doInviteFriend(): Promise<string> {
+    if (!ownerId) throw new Error('Still starting up — try again in a moment');
+    return inviteFriend(ownerId);
+  }
+  async function doRedeemFriend(code: string): Promise<void> {
+    if (!ownerId) return;
+    await redeemFriend(ownerId, code);
+    await loadFriends(ownerId);
+  }
+  async function doRemoveFriend(friendOwner: string): Promise<void> {
+    if (!ownerId) return;
+    await removeFriend(ownerId, friendOwner);
+    await loadFriends(ownerId);
+  }
+
   // A phone number is the one REQUIRED field — carpool partners need a way to
   // reach you. `null` while we haven't loaded the profile yet (don't block).
   const profileComplete = profile ? !!profile.phone?.trim() : null;
@@ -2980,6 +3019,7 @@ export default function App() {
     setPendingHome(null);
     setFormVisible(false);
     setPlacing(false);
+    setFriends([]);
   }
 
   /** Permanently delete the account (already confirmed in ProfileScreen),
@@ -3656,6 +3696,14 @@ export default function App() {
       <StatusBar style="auto" />
       {activeTab === 'calendar' ? (
         <CalendarTab events={events} onSelectEvent={openDetails} />
+      ) : activeTab === 'friends' ? (
+        <FriendsTab
+          friends={friends}
+          loading={friendsLoading}
+          onInvite={doInviteFriend}
+          onRedeem={doRedeemFriend}
+          onRemove={doRemoveFriend}
+        />
       ) : (
       <>
       <View style={styles.header}>
@@ -3924,6 +3972,14 @@ export default function App() {
         >
           <Text style={[styles.bottomTabIcon, activeTab === 'calendar' && styles.bottomTabIconActive]}>📅</Text>
           <Text style={[styles.bottomTabLabel, activeTab === 'calendar' && styles.bottomTabLabelActive]}>Calendar</Text>
+        </Pressable>
+        <Pressable
+          onPress={() => setActiveTab('friends')}
+          style={styles.bottomTabBtn}
+          hitSlop={4}
+        >
+          <Text style={[styles.bottomTabIcon, activeTab === 'friends' && styles.bottomTabIconActive]}>🤝</Text>
+          <Text style={[styles.bottomTabLabel, activeTab === 'friends' && styles.bottomTabLabelActive]}>Friends</Text>
         </Pressable>
       </View>
 

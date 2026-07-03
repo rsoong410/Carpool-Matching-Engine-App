@@ -430,6 +430,59 @@ def put_profile(body: ProfileUpdate) -> Profile:
     return Profile(**db.get_profile(body.owner))
 
 
+# --- Friends -----------------------------------------------------------------
+# A bidirectional relationship, invited via the same code/link mechanism as
+# every other invite in this app (event, group). No matching logic keys off
+# friendship directly — it's a faster way to find someone to invite to a group
+# or event than typing/sharing a raw code.
+
+class FriendOut(BaseModel):
+    owner: str
+    username: str | None = None
+
+
+class FriendsResponse(BaseModel):
+    friends: list[FriendOut]
+
+
+class FriendInviteResponse(BaseModel):
+    code: str
+
+
+@app.post("/friends/invite", response_model=FriendInviteResponse)
+def invite_friend(owner: str) -> FriendInviteResponse:
+    """Mint a fresh, single-use invite code for `owner` to share."""
+    if db.get_profile(owner) is None:
+        raise HTTPException(404, "no such user")
+    return FriendInviteResponse(code=db.create_friend_invite(owner))
+
+
+class RedeemFriendBody(BaseModel):
+    owner: str
+    code: str
+
+
+@app.post("/friends/redeem", response_model=FriendOut)
+def redeem_friend(body: RedeemFriendBody) -> FriendOut:
+    """Redeem someone else's friend invite code, becoming friends with them."""
+    inviter = db.redeem_friend_invite(body.code.strip().upper(), body.owner)
+    if inviter is None:
+        raise HTTPException(404, "invalid invite code, or that's your own code")
+    return FriendOut(owner=inviter, username=db.get_username(inviter))
+
+
+@app.get("/friends", response_model=FriendsResponse)
+def list_friends(owner: str) -> FriendsResponse:
+    return FriendsResponse(
+        friends=[FriendOut(owner=f, username=db.get_username(f)) for f in db.list_friends(owner)]
+    )
+
+
+@app.delete("/friends/{friend_owner}")
+def remove_friend(friend_owner: str, owner: str) -> dict[str, bool]:
+    return {"removed": db.remove_friendship(owner, friend_owner)}
+
+
 @app.get("/geocode", response_model=GeocodeResponse)
 def geocode(q: str, limit: int = 5) -> GeocodeResponse:
     """Turn an address string into candidate coordinates for the trip form.

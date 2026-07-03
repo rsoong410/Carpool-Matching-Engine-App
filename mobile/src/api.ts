@@ -20,6 +20,7 @@ import {
   EditNotice,
   EventOut,
   FindMatchResponse,
+  Friend,
   InvitePreview,
   InviteRoutePreview,
   MatchResponse,
@@ -141,6 +142,42 @@ export async function updateProfile(
     throw new Error(`Saving profile failed (${res.status}): ${detail}`);
   }
   return (await res.json()) as Profile;
+}
+
+// --- friends -----------------------------------------------------------------
+/** Mint a fresh, single-use invite code to share with a friend. */
+export async function inviteFriend(owner: string): Promise<string> {
+  const res = await fetch(`${BASE_URL}/friends/invite?owner=${encodeURIComponent(owner)}`, { method: 'POST' });
+  if (!res.ok) throw new Error(`Creating invite failed (${res.status})`);
+  return ((await res.json()) as { code: string }).code;
+}
+
+/** Redeem someone else's friend invite code, becoming friends with them. */
+export async function redeemFriend(owner: string, code: string): Promise<Friend> {
+  const res = await fetch(`${BASE_URL}/friends/redeem`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ owner, code }),
+  });
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`That code didn't work (${res.status}): ${detail}`);
+  }
+  return (await res.json()) as Friend;
+}
+
+export async function listFriends(owner: string): Promise<Friend[]> {
+  const res = await fetch(`${BASE_URL}/friends?owner=${encodeURIComponent(owner)}`);
+  if (!res.ok) throw new Error(`Loading friends failed (${res.status})`);
+  return ((await res.json()) as { friends: Friend[] }).friends;
+}
+
+export async function removeFriend(owner: string, friendOwner: string): Promise<void> {
+  const res = await fetch(
+    `${BASE_URL}/friends/${encodeURIComponent(friendOwner)}?owner=${encodeURIComponent(owner)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) throw new Error(`Removing friend failed (${res.status})`);
 }
 
 // --- persistent events -----------------------------------------------------

@@ -179,6 +179,48 @@ def test_delete_account_removes_user_and_events():
     assert client.delete("/account", params={"owner": token}).status_code == 404
 
 
+def test_friend_invite_and_redeem_creates_bidirectional_friendship():
+    a = client.post("/signup", json={"username": f"friend-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"friend-b-{os.getpid()}", "password": "secret"}).json()
+
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    assert len(code) == 6
+
+    redeemed = client.post("/friends/redeem", json={"owner": b["token"], "code": code}).json()
+    assert redeemed["owner"] == a["token"]
+    assert redeemed["username"] == a["username"]
+
+    # Bidirectional: each side sees the other in their own friends list.
+    a_friends = client.get("/friends", params={"owner": a["token"]}).json()["friends"]
+    assert any(f["owner"] == b["token"] for f in a_friends)
+    b_friends = client.get("/friends", params={"owner": b["token"]}).json()["friends"]
+    assert any(f["owner"] == a["token"] for f in b_friends)
+
+    # A code is single-use — redeeming it again fails.
+    c = client.post("/signup", json={"username": f"friend-c-{os.getpid()}", "password": "secret"}).json()
+    assert client.post("/friends/redeem", json={"owner": c["token"], "code": code}).status_code == 404
+
+
+def test_friend_invite_rejects_own_code_and_unknown_code():
+    a = client.post("/signup", json={"username": f"friend-own-{os.getpid()}", "password": "secret"}).json()
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    assert client.post("/friends/redeem", json={"owner": a["token"], "code": code}).status_code == 404
+    assert client.post("/friends/redeem", json={"owner": a["token"], "code": "ZZZZZZ"}).status_code == 404
+
+
+def test_unfriend_removes_the_relationship_for_both_sides():
+    a = client.post("/signup", json={"username": f"unfriend-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"unfriend-b-{os.getpid()}", "password": "secret"}).json()
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    client.post("/friends/redeem", json={"owner": b["token"], "code": code})
+
+    assert client.delete(f"/friends/{b['token']}", params={"owner": a["token"]}).json()["removed"] is True
+    assert client.get("/friends", params={"owner": a["token"]}).json()["friends"] == []
+    assert client.get("/friends", params={"owner": b["token"]}).json()["friends"] == []
+    # Already gone -> False, not an error.
+    assert client.delete(f"/friends/{b['token']}", params={"owner": a["token"]}).json()["removed"] is False
+
+
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():
     """A hard DELETE of the `users` row would orphan `get_username` lookups for
     any chat thread the chat-persistence cleanup deliberately kept around,

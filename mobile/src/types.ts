@@ -323,3 +323,11 @@ export interface EditNotice {
   my_event_id: string;
   counterpart_username: string | null;
 }
+
+/** Someone you're friends with — a bidirectional relationship, invited via
+ * code/link like everything else. No carpool logic keys off this directly;
+ * it's a faster way to find someone to invite to a group or event. */
+export interface Friend {
+  owner: string;
+  username: string | null;
+}
