@@ -143,6 +143,44 @@ function buildHtml(
     L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
       maxZoom: 19, attribution: '&copy; OpenStreetMap',
     }).addTo(map);
+    // Give the map a valid view IMMEDIATELY, before any marker/route rendering
+    // runs. A Leaflet map with no view set renders only its controls over a
+    // bare grey background and never requests tiles. All the fitBounds/setView
+    // calls that would normally set the view live at the very END of this
+    // script (fitDefault) — so if ANY rendering step in between throws, that
+    // final fit never runs and the map is left permanently grey. Seeding a
+    // safe view here means tiles always load; fitDefault just refines it.
+    (function () {
+      var c = D.homeFallback ? [D.homeFallback.lat, D.homeFallback.lng]
+        : (D.trips && D.trips[0] ? [D.trips[0].origin.lat, D.trips[0].origin.lng] : [37.78, -122.41]);
+      map.setView(c, 13);
+    })();
+    // The embedded WebView can hand Leaflet its real pixel size a moment AFTER
+    // the map initializes (React Native lays out the WebView around the same
+    // time this page loads, and remounts it wholesale whenever the data
+    // changes — e.g. the instant a ride is accepted). If Leaflet measured a
+    // 0x0 container at init and nothing ever re-measures it, the map paints
+    // only its controls over a bare grey background and never requests tiles.
+    // Watch the container for any size change and re-measure each time, plus a
+    // few timed retries as a backstop for platforms without ResizeObserver.
+    try {
+      if (window.ResizeObserver) {
+        var ro = new ResizeObserver(function () { map.invalidateSize(); });
+        ro.observe(document.getElementById('map'));
+      }
+    } catch (e) { /* ResizeObserver unavailable — the timed retries below cover it */ }
+    [50, 200, 500, 1000].forEach(function (ms) {
+      setTimeout(function () { map.invalidateSize(); }, ms);
+    });
+    // Surface any uncaught error in this page back to React Native (logged in
+    // the JS console there) instead of it silently halting the script and
+    // leaving a grey map with no explanation.
+    window.onerror = function (msg, src, line, col) {
+      if (window.ReactNativeWebView) {
+        window.ReactNativeWebView.postMessage(JSON.stringify({ type: 'error', message: String(msg) + ' @' + line + ':' + col }));
+      }
+      return false;
+    };
 
     const hhmm = function (s) {
       var h = parseInt(s.substring(11, 13), 10);
@@ -537,10 +575,17 @@ function buildHtml(
     // would otherwise bury the CONFIRMED green route underneath it — the ride
     // that's actually happening should read on top. Lift every confirmed
     // carpool line back to the front now that the pending ones are down.
-    D.carpools.forEach(function (cp) {
-      const g = groups[cp.driver.id];
-      if (g && g.line) g.line.bringToFront();
-    });
+    // Wrapped defensively: bringToFront() reaches into Leaflet's SVG renderer,
+    // and if that ever throws (e.g. the path's renderer pane isn't ready in
+    // this embedded WebView) it must NOT abort the rest of the script — doing
+    // so skipped fitDefault() and left the whole map grey after a ride was
+    // confirmed (the confirmed-carpool path is the only one that runs this).
+    try {
+      D.carpools.forEach(function (cp) {
+        const g = groups[cp.driver.id];
+        if (g && g.line && g.line.bringToFront) g.line.bringToFront();
+      });
+    } catch (e) { /* z-order is cosmetic; never let it break the map */ }
 
     // A driver's live position while en route (updated by RN without a full
     // page reload — see window.setLiveDriver, called from syncWebView).
@@ -839,10 +884,15 @@ export function CarpoolMap({
             const msg = JSON.parse(e.nativeEvent.data);
             if (msg.type === 'select' && typeof msg.id === 'string') onSelect(msg.id);
             else if (msg.type === 'place' && onPlace) onPlace(msg.lat, msg.lng);
+            // A JS error inside the Leaflet page (see window.onerror in
+            // buildHtml). Log it so a grey/blank map has a traceable cause
+            // instead of failing silently.
+            else if (msg.type === 'error') console.warn('[CarpoolMap page error]', msg.message);
           } catch {
             // ignore malformed messages
           }
         }}
+        onError={(e) => console.warn('[CarpoolMap WebView error]', e.nativeEvent)}
       />
       <Pressable
         style={styles.recenter}
