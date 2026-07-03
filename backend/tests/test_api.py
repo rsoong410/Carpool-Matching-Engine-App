@@ -27,49 +27,14 @@ os.environ["CARPOOL_DB"] = _db
 from fastapi.testclient import TestClient  # noqa: E402
 
 from app.main import app  # noqa: E402
-from scripts.sample_data import SAMPLE_TRIPS  # noqa: E402
 
 client = TestClient(app)
-
-
-def _payload(trips):
-    """Serialize Trip objects to JSON-ready dicts (datetimes -> ISO strings)."""
-    return {"trips": [t.model_dump(mode="json") for t in trips]}
 
 
 def test_health():
     r = client.get("/health")
     assert r.status_code == 200
     assert r.json() == {"status": "ok"}
-
-
-def test_match_sample_data_round_trip():
-    """POSTing the fixtures yields the known-good assignment as JSON."""
-    r = client.post("/match", json=_payload(SAMPLE_TRIPS))
-    assert r.status_code == 200
-
-    body = r.json()
-    assert [cp["driver"]["id"] for cp in body["carpools"]] == ["d1", "d2"]
-    assert [
-        rider["id"] for cp in body["carpools"] for rider in cp["riders"]
-    ] == ["r1", "r2"]
-    assert [t["id"] for t in body["unmatched"]] == ["r3"]
-
-    # Metric fields survive the round trip.
-    assert body["carpools"][0]["total_detour_minutes"] is not None
-    assert body["carpools"][0]["estimated_arrival"] is not None
-
-
-def test_empty_pool_is_valid_and_empty():
-    r = client.post("/match", json={"trips": []})
-    assert r.status_code == 200
-    assert r.json() == {"carpools": [], "unmatched": []}
-
-
-def test_malformed_trip_is_rejected_422():
-    """A trip missing required fields is rejected by validation, not crashed on."""
-    r = client.post("/match", json={"trips": [{"id": "oops"}]})
-    assert r.status_code == 422
 
 
 def _me(role: str, lat: float, lng: float, dest, seats: int = 1):
@@ -93,51 +58,9 @@ def _me(role: str, lat: float, lng: float, dest, seats: int = 1):
     }
 
 
-# Real destinations matching the seed pool (within the matcher's radius).
+# Real destinations, used throughout as stable, geocodable places.
 SCHOOL = {"lat": 37.76352, "lng": -122.42941, "label": "Everett Middle School"}
 PARK = {"lat": 37.75972, "lng": -122.42713, "label": "Mission Dolores Park"}
-
-
-def _me_seed_aligned(role: str, lat: float, lng: float, dest, seats: int = 1):
-    """Like `_me`, but pinned to the seed pool's own fixed date (`pool.py`'s
-    `_t()` helper) — `/find-match` is stateless (nothing persisted, so
-    `expire_stale_pending_requests` never touches it) and matches by ABSOLUTE
-    datetime, not time-of-day alone, so it only lines up with the seed
-    pool's drivers/riders when posted on that exact same calendar date."""
-    me = _me(role, lat, lng, dest, seats)
-    me["pickup"] = {"earliest": "2026-06-23T07:30:00", "latest": "2026-06-23T07:50:00"}
-    me["arrival"] = {"earliest": "2026-06-23T08:00:00", "latest": "2026-06-23T08:20:00"}
-    return me
-
-
-def test_find_match_places_a_rider_with_a_pool_driver():
-    """Posting a school-bound rider matches one of the pool's drivers."""
-    r = client.post("/find-match", json={"trip": _me_seed_aligned("rider", 37.7705, -122.4310, SCHOOL)})
-    assert r.status_code == 200
-    body = r.json()
-    assert body["matched"] is True
-    cp = body["your_carpool"]
-    assert cp["driver"]["role"] == "driver"
-    assert any(rider["id"] == "me" for rider in cp["riders"])  # I'm a passenger
-
-
-def test_find_match_unmatched_when_nobody_serves_my_destination():
-    """A park-bound rider has no driver in the pool -> no match."""
-    r = client.post("/find-match", json={"trip": _me("rider", 37.7540, -122.4300, PARK)})
-    body = r.json()
-    assert body["matched"] is False
-    assert body["your_carpool"] is None
-    # The Smiths are also park-bound -> surfaced as "others going my way".
-    assert any(t["id"] == "r3" for t in body["others_to_destination"])
-
-
-def test_find_match_as_driver_picks_up_pool_riders():
-    """Posting myself as a driver to school carries pool riders."""
-    r = client.post("/find-match", json={"trip": _me_seed_aligned("driver", 37.7720, -122.4360, SCHOOL, seats=3)})
-    body = r.json()
-    assert body["matched"] is True
-    assert body["your_carpool"]["driver"]["id"] == "me"
-    assert len(body["your_carpool"]["riders"]) >= 1
 
 
 def test_signup_login_and_duplicate_username():
@@ -749,12 +672,8 @@ def test_delete_other_owners_event_is_a_noop():
 
 
 def test_ride_request_accept_flow():
-    """Rider posts -> sees the driver as a candidate -> sends a request with a
-    note -> driver accepts.
-
-    Uses the PARK destination, which the seed pool has NO driver for, so the
-    rider's only candidate is the *real* driver account we create here.
-    """
+    """Rider posts -> previews the route with a specific driver (found via
+    their invite code/link) -> sends a request with a note -> driver accepts."""
     drv = client.post("/signup", json={"username": f"drv-{os.getpid()}", "password": "secret"}).json()
     rdr = client.post("/signup", json={"username": f"rdr-{os.getpid()}", "password": "secret"}).json()
 
@@ -776,14 +695,12 @@ def test_ride_request_accept_flow():
     assert rider_event["matched"] is False
     assert rider_event["request_status"] is None
 
-    # The driver shows up as a candidate (with detour + preview).
-    cands = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rdr["token"]}
-    ).json()["candidates"]
-    assert any(c["driver_event_id"] == drv_event["id"] for c in cands)
-    chosen = next(c for c in cands if c["driver_event_id"] == drv_event["id"])
-    assert chosen["driver_username"] == drv["username"]
-    assert chosen["added_minutes"] is not None and chosen["preview_carpool"] is not None
+    # Preview the route with this specific driver (with detour + preview).
+    preview = client.get("/preview-route", params={
+        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
+    }).json()
+    assert preview["driver_username"] == drv["username"]
+    assert preview["added_minutes"] is not None and preview["preview_carpool"] is not None
 
     # Rider sends a request to that driver, with an optional note.
     sent = client.post("/requests", json={
@@ -960,10 +877,6 @@ def test_rider_can_ask_multiple_drivers_and_accept_cancels_others():
     assert ev["request_status"] == "pending"
     assert {o["driver_event_id"] for o in ev["outgoing_requests"]} == {de1["id"], de2["id"]}
     assert all(o["status"] == "pending" for o in ev["outgoing_requests"])
-
-    # Each driver sees their own incoming ask; once asked they drop off candidates.
-    cands = client.get(f"/events/{re['id']}/candidates", params={"owner": rd["token"]}).json()["candidates"]
-    assert de1["id"] not in {c["driver_event_id"] for c in cands}
 
     # Driver 1 accepts.
     rid1 = client.get("/requests/incoming", params={"owner": d1["token"]}).json()["requests"][0]["id"]
@@ -1391,7 +1304,8 @@ def test_chat_persists_across_separate_requests_with_the_same_person():
 
 
 def test_private_rider_not_offered_an_occupied_car():
-    """A share_ok=False rider can't be seated in a car that already has a rider."""
+    """A share_ok=False rider can't be seated in a car that already has a rider —
+    enforced at accept time, since browsing candidates no longer exists."""
     drv = client.post("/signup", json={"username": f"drv3-{os.getpid()}", "password": "secret"}).json()
     r1 = client.post("/signup", json={"username": f"r3a-{os.getpid()}", "password": "secret"}).json()
     r2 = client.post("/signup", json={"username": f"r3b-{os.getpid()}", "password": "secret"}).json()
@@ -1409,19 +1323,24 @@ def test_private_rider_not_offered_an_occupied_car():
     req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
     client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
 
-    # r2 wants a PRIVATE ride -> that now-occupied car is not a candidate.
+    # r2 wants a PRIVATE ride -> asking the now-occupied car is refused at accept time.
     private = _me("rider", 37.7590, -122.4285, PARK)
     private["share_ok"] = False
     e2 = client.post("/events", json={"owner": r2["token"], "days": [], "trip": private}).json()
-    cands = client.get(f"/events/{e2['id']}/candidates", params={"owner": r2["token"]}).json()["candidates"]
-    assert all(c["driver_event_id"] != drv_event["id"] for c in cands)
+    client.post("/requests", json={
+        "owner": r2["token"], "rider_event_id": e2["id"], "driver_event_id": drv_event["id"],
+    })
+    req_id2 = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
+    resp = client.post(f"/requests/{req_id2}/respond", json={"owner": drv["token"], "decision": "accept"})
+    assert resp.status_code == 409
 
     for o, e in [(drv, drv_event), (r1, e1), (r2, e2)]:
         client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
 
 
 def test_driver_invites_rider_and_rider_accepts():
-    """Driver browses rider-candidates, invites one; the rider accepts."""
+    """Driver invites a rider they already know (found via invite code/link);
+    the rider accepts."""
     drv = client.post("/signup", json={"username": f"drv6-{os.getpid()}", "password": "secret"}).json()
     rdr = client.post("/signup", json={"username": f"rdr6-{os.getpid()}", "password": "secret"}).json()
     drv_event = client.post("/events", json={
@@ -1430,12 +1349,6 @@ def test_driver_invites_rider_and_rider_accepts():
     rider_event = client.post("/events", json={
         "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
     }).json()
-
-    # Driver sees the rider as a candidate to invite.
-    rcands = client.get(
-        f"/events/{drv_event['id']}/rider-candidates", params={"owner": drv["token"]}
-    ).json()["candidates"]
-    assert any(c["driver_event_id"] == rider_event["id"] for c in rcands)
 
     # Driver invites the rider (initiated_by=driver).
     sent = client.post("/requests", json={
@@ -1522,7 +1435,7 @@ def test_driver_can_cancel_their_own_pending_invitation():
 
 
 def test_profile_update_and_contact_visible_to_candidate():
-    """A driver's saved profile shows up as contact info on a rider's candidate."""
+    """A driver's saved profile shows up as contact info in the route preview."""
     drv = client.post("/signup", json={"username": f"drv5-{os.getpid()}", "password": "secret"}).json()
     rdr = client.post("/signup", json={"username": f"rdr5-{os.getpid()}", "password": "secret"}).json()
 
@@ -1543,10 +1456,9 @@ def test_profile_update_and_contact_visible_to_candidate():
     rider_event = client.post("/events", json={
         "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
     }).json()
-    cands = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rdr["token"]}
-    ).json()["candidates"]
-    chosen = next(c for c in cands if c["driver_event_id"] == drv_event["id"])
+    chosen = client.get("/preview-route", params={
+        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
+    }).json()
     assert chosen["contact"]["phone"] == "555-0101"
     assert chosen["contact"]["license"] == "D1234"
     assert chosen["contact"]["bio"] == "Dad of two, drives a minivan."
@@ -1715,7 +1627,7 @@ def test_reorder_pickups_persists_and_survives_a_refresh():
 
 def test_profile_supports_name_and_age_fields():
     """First/last name and age round-trip through PUT/GET /profile and surface
-    on a carpool member's contact card."""
+    on a carpool member's contact card (via the route preview)."""
     drv = client.post("/signup", json={"username": f"nme-{os.getpid()}", "password": "secret"}).json()
     rdr = client.post("/signup", json={"username": f"nmr-{os.getpid()}", "password": "secret"}).json()
 
@@ -1736,10 +1648,9 @@ def test_profile_supports_name_and_age_fields():
     rider_event = client.post("/events", json={
         "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
     }).json()
-    cands = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rdr["token"]}
-    ).json()["candidates"]
-    chosen = next(c for c in cands if c["driver_event_id"] == drv_event["id"])
+    chosen = client.get("/preview-route", params={
+        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
+    }).json()
     assert chosen["contact"]["first_name"] == "Pat"
     assert chosen["contact"]["last_name"] == "Nguyen"
 
@@ -1813,10 +1724,9 @@ def test_car_details_and_photo_round_trip_to_contact_card():
     rider_event = client.post("/events", json={
         "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
     }).json()
-    cands = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rdr["token"]}
-    ).json()["candidates"]
-    contact = next(c for c in cands if c["driver_event_id"] == drv_event["id"])["contact"]
+    contact = client.get("/preview-route", params={
+        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
+    }).json()["contact"]
     assert (contact["car_make"], contact["car_model"], contact["car_color"], contact["car_plate"]) == (
         "Honda", "Civic", "Blue", "ABC123",
     )
@@ -1874,21 +1784,22 @@ def test_rider_rates_driver_after_confirmed_ride():
     client.post(f"/requests/{req2}/respond", json={"owner": drv["token"], "decision": "accept"})
     client.post(f"/requests/{req2}/rate", json={"owner": r2["token"], "stars": 3})
 
-    # Check the average via a THIRD rider's candidate list (the existing riders
-    # are already linked to this driver, so they'd drop off candidates).
+    # Check the average via a THIRD rider's route preview against this driver.
     other = client.post("/signup", json={"username": f"rt3-{os.getpid()}", "password": "secret"}).json()
     e3 = client.post("/events", json={
         "owner": other["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK),
     }).json()
-    cands = client.get(f"/events/{e3['id']}/candidates", params={"owner": other["token"]}).json()["candidates"]
-    chosen = next(c for c in cands if c["driver_event_id"] == drv_event["id"])
+    chosen = client.get("/preview-route", params={
+        "owner": other["token"], "rider_event_id": e3["id"], "driver_event_id": drv_event["id"],
+    }).json()
     assert chosen["contact"]["rating_avg"] == 4.0
     assert chosen["contact"]["rating_count"] == 2
 
     # Re-rating the same ride replaces the value, doesn't add a second rating.
     client.post(f"/requests/{req1}/rate", json={"owner": r1["token"], "stars": 1})
-    cands = client.get(f"/events/{e3['id']}/candidates", params={"owner": other["token"]}).json()["candidates"]
-    chosen = next(c for c in cands if c["driver_event_id"] == drv_event["id"])
+    chosen = client.get("/preview-route", params={
+        "owner": other["token"], "rider_event_id": e3["id"], "driver_event_id": drv_event["id"],
+    }).json()
     assert chosen["contact"]["rating_count"] == 2
     assert chosen["contact"]["rating_avg"] == 2.0  # (1 + 3) / 2
 
@@ -1896,13 +1807,12 @@ def test_rider_rates_driver_after_confirmed_ride():
         client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
 
 
-def test_recurrence_mismatch_excludes_candidates_and_blocks_requests():
+def test_recurrence_mismatch_blocks_requests():
     """A driver who only drives on days the one-time rider never travels never
-    falls on the same day -> not offered as a candidate on either side, and a
-    direct request between them is rejected. The driver's recurrence is derived
-    from the rider's actual (tomorrow's) weekday so this doesn't depend on what
-    real day the suite happens to run — it used to hardcode Sun/Sat and broke
-    every weekend."""
+    falls on the same day -> a direct request between them is rejected. The
+    driver's recurrence is derived from the rider's actual (tomorrow's) weekday
+    so this doesn't depend on what real day the suite happens to run — it used
+    to hardcode Sun/Sat and broke every weekend."""
     # `_me` dates one-time events to tomorrow; app weekday convention is
     # 0=Sun..6=Sat. Pick three driver days that deliberately EXCLUDE it.
     tomorrow_dow = ((datetime.now() + timedelta(days=1)).weekday() + 1) % 7
@@ -1918,16 +1828,6 @@ def test_recurrence_mismatch_excludes_candidates_and_blocks_requests():
         "owner": rider["token"], "days": [],  # one-time, fixture date is a Tuesday
         "trip": _me("rider", 37.7570, -122.4275, PARK),
     }).json()
-
-    cands_resp = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rider["token"]}
-    ).json()
-    assert all(c["driver_event_id"] != drv_event["id"] for c in cands_resp["candidates"])
-
-    rider_cands_resp = client.get(
-        f"/events/{drv_event['id']}/rider-candidates", params={"owner": drv["token"]}
-    ).json()
-    assert all(c["driver_event_id"] != rider_event["id"] for c in rider_cands_resp["candidates"])
 
     r = client.post("/requests", json={
         "owner": rider["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
@@ -1967,11 +1867,6 @@ def test_recurring_trips_match_even_when_created_on_different_calendar_dates():
         "trip": rider_trip,
     }).json()
 
-    cands = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rider["token"]}
-    ).json()["candidates"]
-    assert any(c["driver_event_id"] == drv_event["id"] for c in cands)
-
     r = client.post("/requests", json={
         "owner": rider["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
     })
@@ -1988,33 +1883,6 @@ def test_recurring_trips_match_even_when_created_on_different_calendar_dates():
         client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
 
 
-def test_private_event_hidden_from_candidates_and_others_to_destination():
-    """A private driver event never shows up for a stranger's candidate list or
-    'others heading my way' count — only via its invite code."""
-    drv = client.post("/signup", json={"username": f"priv-d-{os.getpid()}", "password": "secret"}).json()
-    created = client.post("/events", json={
-        "owner": drv["token"], "days": [],
-        "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-        "is_private": True,
-    }).json()
-    assert created["is_private"] is True
-    assert created["invite_code"] and len(created["invite_code"]) == 6
-
-    stranger = client.post("/signup", json={"username": f"priv-r-{os.getpid()}", "password": "secret"}).json()
-    e_stranger = client.post("/events", json={
-        "owner": stranger["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK),
-    }).json()
-
-    cands = client.get(
-        f"/events/{e_stranger['id']}/candidates", params={"owner": stranger["token"]}
-    ).json()["candidates"]
-    assert all(c["driver_event_id"] != created["id"] for c in cands)
-    assert all(t["id"] != created["id"] for t in e_stranger["others_to_destination"])
-
-    for o, e in [(drv, created), (stranger, e_stranger)]:
-        client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
-
-
 def test_invite_code_redeem_creates_and_auto_accepts_a_rider_request():
     """A driver's code, redeemed by a rider, creates a rider-initiated request
     and immediately ACCEPTS it (no separate driver decision needed — the
@@ -2024,7 +1892,6 @@ def test_invite_code_redeem_creates_and_auto_accepts_a_rider_request():
     drv_event = client.post("/events", json={
         "owner": drv["token"], "days": [],
         "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-        "is_private": True,
     }).json()
     code = drv_event["invite_code"]
 
@@ -2107,13 +1974,12 @@ def test_invite_redeem_respects_auto_accept_preference():
 
 
 def test_invite_preview_shows_trip_without_redeeming():
-    """GET /invite/preview returns the driver's trip/days/visibility WITHOUT
-    creating a request — used to prefill a new rider event correctly."""
+    """GET /invite/preview returns the driver's trip/days WITHOUT creating a
+    request — used to prefill a new rider event correctly."""
     drv = client.post("/signup", json={"username": f"prev-d-{os.getpid()}", "password": "secret"}).json()
     drv_event = client.post("/events", json={
         "owner": drv["token"], "days": [1, 3, 5],
         "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-        "is_private": True,
     }).json()
     code = drv_event["invite_code"]
     rider = client.post("/signup", json={"username": f"prev-r-{os.getpid()}", "password": "secret"}).json()
@@ -2123,7 +1989,6 @@ def test_invite_preview_shows_trip_without_redeeming():
     body = preview.json()
     assert body["driver_username"] == drv["username"]
     assert body["days"] == [1, 3, 5]
-    assert body["is_private"] is True
     assert body["trip"]["destination"]["label"] == PARK["label"]
     # No riders confirmed yet -> no real multi-stop carpool to preview, but
     # the driver's own solo route + contact card (photo/avatar) still show —
@@ -2212,7 +2077,6 @@ def test_invite_code_rejects_invalid_own_code_and_non_driver_codes():
     drv_event = client.post("/events", json={
         "owner": drv["token"], "days": [],
         "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-        "is_private": True,
     }).json()
     rider = client.post("/signup", json={"username": f"inv-bad-r-{os.getpid()}", "password": "secret"}).json()
     rider_event = client.post("/events", json={
@@ -2297,15 +2161,14 @@ def test_redeem_is_rejected_when_the_rider_does_not_fit_the_driver_car():
 
 
 def test_every_event_gets_a_code_and_redemption_shows_up_for_the_owner():
-    """Even a PUBLIC event gets an invite code; redeeming it surfaces on the
-    owner's event as `invite_redeemed_by`, and (since redeeming auto-accepts)
-    the rider is immediately confirmed in the driver's carpool."""
+    """Every event gets an invite code; redeeming it surfaces on the owner's
+    event as `invite_redeemed_by`, and (since redeeming auto-accepts) the
+    rider is immediately confirmed in the driver's carpool."""
     drv = client.post("/signup", json={"username": f"code-d-{os.getpid()}", "password": "secret"}).json()
     drv_event = client.post("/events", json={
         "owner": drv["token"], "days": [],
         "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
     }).json()
-    assert drv_event["is_private"] is False
     assert drv_event["invite_code"] and len(drv_event["invite_code"]) == 6
     assert drv_event["invite_redeemed_by"] == []
 
@@ -2331,11 +2194,14 @@ def test_every_event_gets_a_code_and_redemption_shows_up_for_the_owner():
 
 
 def test_business_rule_violation_is_rejected_422():
-    """A Trip-level validator (arrival before pickup) surfaces as a 422."""
-    bad = SAMPLE_TRIPS[0].model_dump(mode="json")
+    """A Trip-level validator (arrival before pickup) surfaces as a 422 —
+    checked via POST /events, since that's the only endpoint left that
+    accepts a raw Trip body straight from the client."""
+    owner = client.post("/signup", json={"username": f"badtrip-{os.getpid()}", "password": "secret"}).json()
+    bad = _me("driver", 37.7560, -122.4290, PARK)
     # Force arrival window entirely before the pickup window.
     bad["arrival"] = {"earliest": "2026-06-23T06:00:00", "latest": "2026-06-23T06:10:00"}
-    r = client.post("/match", json={"trips": [bad]})
+    r = client.post("/events", json={"owner": owner["token"], "days": [], "trip": bad})
     assert r.status_code == 422
 
 
@@ -2362,37 +2228,6 @@ def test_mark_ride_as_done_is_local_and_does_not_touch_the_other_party():
     assert drv_now["completed_early"] is True
 
     client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
-
-
-def test_completed_ride_no_longer_shows_up_as_a_candidate():
-    """Once a driver marks their own ride done, they must stop appearing as
-    a live candidate to riders searching for a ride — a done ride is over,
-    not still "happening" to someone else browsing candidates."""
-    drv = client.post("/signup", json={"username": f"done-cand-d-{os.getpid()}", "password": "secret"}).json()
-    drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [],
-        "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-    }).json()
-    rdr = client.post("/signup", json={"username": f"done-cand-r-{os.getpid()}", "password": "secret"}).json()
-    rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7570, -122.4275, PARK),
-    }).json()
-
-    # Before marking done: shows up as a normal candidate.
-    cands = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rdr["token"]}
-    ).json()["candidates"]
-    assert any(c["driver_event_id"] == drv_event["id"] for c in cands)
-
-    client.post(f"/events/{drv_event['id']}/complete", json={"owner": drv["token"]})
-
-    cands_after = client.get(
-        f"/events/{rider_event['id']}/candidates", params={"owner": rdr["token"]}
-    ).json()["candidates"]
-    assert not any(c["driver_event_id"] == drv_event["id"] for c in cands_after)
-
-    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
-    client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
 
 
 def test_declined_request_cannot_be_re_accepted_bypassing_feasibility():

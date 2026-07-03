@@ -546,23 +546,6 @@ def update_profile(uid: str, fields: dict) -> None:
         conn.close()
 
 
-def reseed_pool(pool: list[Trip]) -> None:
-    """Refresh the standing pool (owner='seed') from `pool.py` on startup.
-
-    Replaces the seed rows so changes to the pool (e.g. new destinations) always
-    take effect, while leaving real users' events (owner != 'seed') untouched.
-    """
-    conn = _connect()
-    try:
-        conn.execute("DELETE FROM events WHERE owner = 'seed'")
-        for t in pool:
-            conn.execute(
-                "INSERT INTO events (id, owner, days, trip_json) VALUES (?,?,?,?)",
-                (t.id, "seed", json.dumps([0, 1, 2, 3, 4, 5, 6]), t.model_dump_json()),
-            )
-        conn.commit()
-    finally:
-        conn.close()
 
 
 def _new_invite_code(conn: sqlite3.Connection, table: str = "events", column: str = "invite_code") -> str:
@@ -1525,56 +1508,6 @@ def list_events(owner: str) -> list[tuple[str, list[int], Trip]]:
         trip = Trip.model_validate_json(r["trip_json"])
         out.append((r["id"], days, _normalize_recurring_trip(days, trip)))
     return out
-
-
-def trips_excluding_owner(owner: str) -> list[Trip]:
-    """Everyone else's PUBLIC, still-active trips — the pool to match one of
-    `owner`'s events against. Private events are excluded (only reachable via
-    their invite code), and so is anyone who's manually marked their own ride
-    done (`completed_early`) — that ride is over, it shouldn't keep showing
-    up as a live candidate to match against."""
-    conn = _connect()
-    try:
-        rows = conn.execute(
-            "SELECT trip_json FROM events WHERE owner != ? AND is_private = 0 AND completed_early = 0", (owner,)
-        ).fetchall()
-    finally:
-        conn.close()
-    return [Trip.model_validate_json(r["trip_json"]) for r in rows]
-
-
-def events_excluding_owner_with_days(owner: str) -> list[tuple[str, str, list[int], Trip]]:
-    """Like `events_excluding_owner`, but also returns each event's `days`
-    (recurrence), needed for recurrence-aware candidate matching."""
-    conn = _connect()
-    try:
-        rows = conn.execute(
-            "SELECT id, owner, days, trip_json FROM events WHERE owner != ? AND is_private = 0 AND completed_early = 0",
-            (owner,),
-        ).fetchall()
-    finally:
-        conn.close()
-    out = []
-    for r in rows:
-        days = json.loads(r["days"])
-        trip = Trip.model_validate_json(r["trip_json"])
-        out.append((r["id"], r["owner"], days, _normalize_recurring_trip(days, trip)))
-    return out
-
-
-def events_excluding_owner(owner: str) -> list[tuple[str, str, Trip]]:
-    """Everyone else's PUBLIC, still-active events as (event_id, owner, trip)
-    — for candidate search. Private events are excluded (only reachable via
-    their invite code), and so is anyone who's marked their own ride done."""
-    conn = _connect()
-    try:
-        rows = conn.execute(
-            "SELECT id, owner, trip_json FROM events WHERE owner != ? AND is_private = 0 AND completed_early = 0",
-            (owner,),
-        ).fetchall()
-    finally:
-        conn.close()
-    return [(r["id"], r["owner"], Trip.model_validate_json(r["trip_json"])) for r in rows]
 
 
 # --- Friends ----------------------------------------------------------------

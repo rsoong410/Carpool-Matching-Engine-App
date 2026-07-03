@@ -41,7 +41,6 @@ from app.matcher import (
     same_destination,
 )
 from app.models import Carpool, Location, Role, TimeWindow, Trip
-from app.pool import POOL_TRIPS
 from app.routing import HaversineRouter, OsrmError, OsrmRouter, RoutingProvider
 
 
@@ -82,9 +81,8 @@ _router: RoutingProvider = _build_router()
 _geometry: RoutingProvider | None = _build_geometry_provider()
 _geocoder = NominatimGeocoder()
 
-# Stand up the database and refresh the standing pool on startup.
+# Stand up the database on startup.
 db.init_db()
-db.reseed_pool(POOL_TRIPS)
 
 
 def _add_geometry(carpool: Carpool) -> None:
@@ -130,32 +128,6 @@ def _solo_route(trip: Trip) -> SoloRoute:
     return SoloRoute(geometry=geometry, duration_minutes=duration)
 
 
-def _match_one(trip: Trip, pool: list[Trip]) -> tuple[Carpool | None, list[Trip]]:
-    """Match one person's `trip` against `pool`; return (your carpool, others).
-
-    "Others" are pool members heading to the same destination that you didn't end
-    up carpooling with. Shared by /find-match and the /events endpoints.
-    """
-    result = match(_router, [*pool, trip])
-    your = next(
-        (
-            cp
-            for cp in result.carpools
-            if cp.driver.id == trip.id or any(r.id == trip.id for r in cp.riders)
-        ),
-        None,
-    )
-    if your is not None:
-        _add_geometry(your)
-    in_carpool = {your.driver.id, *(r.id for r in your.riders)} if your else set()
-    others = [
-        t
-        for t in pool
-        if same_destination(t.destination, trip.destination) and t.id not in in_carpool
-    ]
-    return your, others
-
-
 def _fmt_hhmm(dt: datetime) -> str:
     """datetime(2026, 6, 23, 13, 5) -> "1:05 PM" — for system chat messages
     that need to show a friendly time."""
@@ -183,23 +155,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-class MatchRequest(BaseModel):
-    """Request body for POST /match: just the pool of trips to match."""
-
-    trips: list[Trip]
-
-
-class MatchResponse(BaseModel):
-    """Response body: the carpools formed and the riders left over.
-
-    Mirrors the engine's `MatchResult`, but as a Pydantic model so FastAPI can
-    serialize it (and document it) automatically.
-    """
-
-    carpools: list[Carpool]
-    unmatched: list[Trip]
 
 
 class GeocodeResult(BaseModel):
@@ -1134,56 +1089,6 @@ def geocode(q: str, limit: int = 5) -> GeocodeResponse:
         return GeocodeResponse(results=[])
 
 
-@app.post("/match", response_model=MatchResponse)
-def post_match(req: MatchRequest) -> MatchResponse:
-    """Run the greedy matcher over the posted trips and return the result.
-
-    Invalid trips (bad coordinates, arrival before pickup, identical
-    origin/destination, ...) are rejected by the `Trip` validators before we get
-    here, which FastAPI reports as a 422 with the offending field — so this
-    handler only ever sees well-formed input.
-    """
-    result = match(_router, req.trips)
-    for cp in result.carpools:
-        _add_geometry(cp)
-    return MatchResponse(carpools=result.carpools, unmatched=result.unmatched)
-
-
-class FindMatchRequest(BaseModel):
-    """POST /find-match body: the single trip the current user is posting."""
-
-    trip: Trip
-
-
-class FindMatchResponse(BaseModel):
-    """The result from ONE user's point of view.
-
-    - `your_carpool`: the carpool you ended up in (as driver or rider), or null.
-    - `others_to_destination`: other people heading to your destination that you
-      are NOT carpooling with — the "others going your way" you can see.
-    """
-
-    matched: bool
-    your_carpool: Carpool | None = None
-    others_to_destination: list[Trip] = []
-
-
-@app.post("/find-match", response_model=FindMatchResponse)
-def find_match(req: FindMatchRequest) -> FindMatchResponse:
-    """Match the user's own trip against the standing pool of other families.
-
-    Unlike /match (which is the raw engine over a given pool), this is the
-    single-user view: we add YOUR trip to the server-side pool, run the matcher,
-    and return only what concerns you — your carpool, plus others bound for the
-    same destination.
-    """
-    your_carpool, others = _match_one(req.trip, POOL_TRIPS)
-    return FindMatchResponse(
-        matched=your_carpool is not None,
-        your_carpool=your_carpool,
-        others_to_destination=others,
-    )
-
 
 # --- Persistent events (SQLite-backed) -------------------------------------
 class OutgoingRequest(BaseModel):
@@ -1245,7 +1150,6 @@ class EventOut(BaseModel):
     trip: Trip
     matched: bool
     your_carpool: Carpool | None = None
-    others_to_destination: list[Trip] = []
     request_status: str | None = None
     request_id: str | None = None      # the rider's active request (to cancel it)
     driver_username: str | None = None
@@ -1258,7 +1162,6 @@ class EventOut(BaseModel):
     pending_invite_requests: list[PendingInvite] = []  # same, with request_id (to cancel one)
     driver_location: DriverLocation | None = None  # rider: their confirmed driver's live position
     my_rating: int | None = None       # rider: stars they already gave this driver (if any)
-    is_private: bool = False           # hidden from candidate matching when true
     invite_code: str | None = None     # every event has one — share to let someone join directly
     invite_redeemed_by: list[str] = []  # usernames who joined via this event's invite code
     accepted_request_ids: dict[str, str] = {}  # driver: rider_event_id -> request_id (to cancel just them)
@@ -1275,7 +1178,6 @@ class CreateEventRequest(BaseModel):
     owner: str          # the user's device id
     days: list[int]     # repeat weekdays (0=Sun..6=Sat); [] = one-time
     trip: Trip
-    is_private: bool = False  # hidden from candidate matching; joinable only via invite code
 
 
 def _confirmed_carpool(
@@ -1415,76 +1317,6 @@ def _accept_preview(req_row) -> tuple[Carpool | None, float | None]:
     return preview_cp, added
 
 
-def _others_to_dest(trip: Trip, days: list[int], owner: str, carpool: Carpool | None) -> list[Trip]:
-    """Other people who could ACTUALLY become a new match for me — same
-    feasibility check `/candidates`/`/rider-candidates` use (seats, share_ok,
-    and a real departure time that fits both schedules), not just "same
-    destination, compatible day." That looser check used to let the badge
-    say e.g. "2 rider matches" while the real candidate list came back
-    empty, since destination+day overlap alone says nothing about whether a
-    schedule that fits both sides actually exists.
-
-    Also excludes anyone already linked to me by an active (pending or
-    accepted) request — they're not a NEW match opportunity, they're already
-    accounted for elsewhere (the pending-invite list, an outstanding ask, or
-    my own confirmed carpool).
-
-    Restricted to the OPPOSITE role — a rider only cares about drivers heading
-    their way (and vice versa); two riders or two drivers can never actually
-    carpool with each other.
-
-    Stamped with usernames so the UI never mislabels someone as "You". These are
-    surfaced as a COUNT only (we don't plot strangers' homes on the map).
-    """
-    in_cp: set[str] = set()
-    if carpool is not None:
-        in_cp = {carpool.driver.id, *(r.id for r in carpool.riders)}
-    is_driver = trip.role == Role.DRIVER
-    opposite_role = Role.RIDER if is_driver else Role.DRIVER
-    # My own already-accepted riders, if I'm the driver in this comparison —
-    # fixed for the whole loop, unlike the candidate driver's own accepted
-    # riders below (which differ per candidate).
-    my_accepted = (
-        _riders_from_requests(db.requests_by_driver_event(trip.id, "accepted")) if is_driver else []
-    )
-    out: list[Trip] = []
-    for _id, t_owner, t_days, t in db.events_excluding_owner_with_days(owner):
-        if t.role != opposite_role:
-            continue
-        if not same_destination(t.destination, trip.destination):
-            continue
-        if t.id == trip.id or t.id in in_cp:
-            continue
-        if not days_overlap(days, trip, t_days, t):
-            continue
-        rider_event_id, driver_event_id = (t.id, trip.id) if is_driver else (trip.id, t.id)
-        link = db.request_between(rider_event_id, driver_event_id)
-        if link is not None and link["status"] in ("pending", "accepted"):
-            continue
-        # A rider already riding with SOME OTHER driver isn't a real match
-        # opportunity for me either, even though they've never asked or been
-        # asked by me specifically (the `link` check above only catches a
-        # direct relationship with ME). A driver, unlike a rider, can still
-        # be a real candidate with existing accepted riders — that's exactly
-        # what `_compatible_addition`/the seat-fit check below already
-        # decides — so this only applies when the candidate is a rider.
-        if is_driver and any(r["status"] == "accepted" for r in db.outgoing_for_rider_event(t.id)):
-            continue
-        named_t = _named(t_owner, t)
-        if is_driver:
-            driver_trip, rider_trip, current = trip, named_t, my_accepted
-        else:
-            driver_trip, rider_trip = named_t, trip
-            current = _riders_from_requests(db.requests_by_driver_event(t.id, "accepted"))
-        if not _compatible_addition(driver_trip, current, rider_trip):
-            continue
-        preview = _confirmed_carpool(driver_trip, [*current, rider_trip], with_geometry=False)
-        if preview is None or not any(r.id == rider_trip.id for r in preview.riders):
-            continue
-        out.append(named_t)
-    return out
-
-
 def _named(owner: str, trip: Trip) -> Trip:
     """Stamp the owner's real username as the trip's `family` for display.
 
@@ -1522,7 +1354,7 @@ def _event_out(event_id: str, owner: str, days: list[int], trip: Trip) -> EventO
     carpool (you + the proposed driver); an accepted one shows the real shared
     carpool; declined/none show no carpool.
     """
-    is_private, invite_code = db.get_event_privacy(event_id)
+    _, invite_code = db.get_event_privacy(event_id)
     redeemed_by = [n for n in (db.get_username(o) for o in db.invite_redeemers(event_id)) if n]
     completed_early = db.is_completed_early(event_id)
     if trip.role == Role.DRIVER:
@@ -1549,13 +1381,12 @@ def _event_out(event_id: str, owner: str, days: list[int], trip: Trip) -> EventO
         return EventOut(
             id=event_id, days=days, trip=trip,
             matched=cp is not None, your_carpool=cp,
-            others_to_destination=_others_to_dest(trip, days, owner, cp),
             request_status=None, driver_username=None,
             contacts=_member_contacts(cp, event_id) if cp else [],
             chat_targets=targets,
             pending_invites=invited,
             pending_invite_requests=invited_requests,
-            is_private=is_private, invite_code=invite_code, invite_redeemed_by=redeemed_by,
+            invite_code=invite_code, invite_redeemed_by=redeemed_by,
             accepted_request_ids=accepted_request_ids,
             solo_route=_solo_route(trip) if cp is None else None,
             pending_request_count=pending_rider_count,
@@ -1613,10 +1444,9 @@ def _event_out(event_id: str, owner: str, days: list[int], trip: Trip) -> EventO
         return EventOut(
             id=event_id, days=days, trip=trip,
             matched=False, your_carpool=None,
-            others_to_destination=_others_to_dest(trip, days, owner, None),
             request_status=None, driver_username=None,
             outgoing_requests=[], incoming_invites=incoming_invites, invite_count=invite_count,
-            is_private=is_private, invite_code=invite_code, invite_redeemed_by=redeemed_by,
+            invite_code=invite_code, invite_redeemed_by=redeemed_by,
             solo_route=_solo_route(trip),
             completed_early=completed_early,
         )
@@ -1647,7 +1477,6 @@ def _event_out(event_id: str, owner: str, days: list[int], trip: Trip) -> EventO
         id=event_id, days=days, trip=trip,
         matched=accepted is not None and your is not None,
         your_carpool=your,
-        others_to_destination=_others_to_dest(trip, days, owner, your),
         request_status=overall,
         request_id=primary["id"] if primary else None,
         driver_username=db.get_username(primary["driver_owner"]) if primary else None,
@@ -1659,7 +1488,7 @@ def _event_out(event_id: str, owner: str, days: list[int], trip: Trip) -> EventO
         invite_count=invite_count,
         driver_location=DriverLocation(**loc) if loc else None,
         my_rating=my_rating,
-        is_private=is_private, invite_code=invite_code, invite_redeemed_by=redeemed_by,
+        invite_code=invite_code, invite_redeemed_by=redeemed_by,
         solo_route=_solo_route(trip) if your is None else None,
         completed_early=completed_early,
     )
@@ -1686,9 +1515,9 @@ def create_event(req: CreateEventRequest) -> EventOut:
     # is driving / being picked up (the client always sends a placeholder "You").
     family = db.get_username(req.owner) or req.trip.family
     trip = req.trip.model_copy(update={"id": event_id, "family": family})
-    db.add_event(req.owner, event_id, req.days, trip, is_private=req.is_private)
-    # A rider event starts with no request — the rider then browses candidate
-    # drivers (GET .../candidates) and sends a request to the one they pick.
+    db.add_event(req.owner, event_id, req.days, trip)
+    # A rider event starts with no request — the rider asks a specific driver
+    # (found via an invite code/link) directly.
     return _event_out(event_id, req.owner, req.days, trip)
 
 
@@ -1696,7 +1525,6 @@ class UpdateEventRequest(BaseModel):
     owner: str
     days: list[int]
     trip: Trip
-    is_private: bool = False
 
 
 @app.put("/events/{event_id}", response_model=EventOut)
@@ -1769,7 +1597,10 @@ def update_event(event_id: str, req: UpdateEventRequest) -> EventOut:
                 "can't save this edit",
             )
 
-    if not db.update_event(req.owner, event_id, req.days, trip, req.is_private):
+    # `is_private` no longer means anything (there's no more public candidate
+    # matching to hide from) — db.update_event still takes the param since the
+    # column stays for backward compat (see db.py), so just pass a constant.
+    if not db.update_event(req.owner, event_id, req.days, trip, False):
         raise HTTPException(404, "no such event for this owner")
     db.mark_requests_edited_for_event(event_id, "driver")
     return _event_out(event_id, req.owner, req.days, trip)
@@ -1911,64 +1742,6 @@ class CandidateDriver(BaseModel):
     contacts: list[ContactOut] = []
 
 
-class CandidatesResponse(BaseModel):
-    candidates: list[CandidateDriver]
-
-
-@app.get("/events/{event_id}/candidates", response_model=CandidatesResponse)
-def event_candidates(event_id: str, owner: str) -> CandidatesResponse:
-    """Drivers who could feasibly carry this rider event, cheapest detour first.
-
-    For each candidate we build the would-be car (driver + their already-accepted
-    riders + this rider) and report the added detour and preview route, so the
-    rider can choose who to ask.
-    """
-    ev = db.get_event(event_id)
-    if ev is None or ev[0] != owner:
-        raise HTTPException(404, "no such event for this owner")
-    if ev[2].role != Role.RIDER:
-        return CandidatesResponse(candidates=[])
-    my_days = ev[1]
-    me = _named(owner, ev[2])
-
-    out: list[CandidateDriver] = []
-    for d_id, d_owner, d_days, d_trip in db.events_excluding_owner_with_days(owner):
-        if d_trip.role != Role.DRIVER:
-            continue
-        # Skip drivers this rider has already asked (or been accepted by).
-        link = db.request_between(event_id, d_id)
-        if link is not None and link["status"] in ("pending", "accepted"):
-            continue
-        driver_trip = _named(d_owner, d_trip)
-        # Recurrence-aware: a driver who never drives a day this rider
-        # actually travels (e.g. weekday-only rider, weekend-only driver)
-        # can't be a candidate at all.
-        if not days_overlap(my_days, me, d_days, d_trip):
-            continue
-        current = _riders_from_requests(db.requests_by_driver_event(d_id, "accepted"))
-        if not _compatible_addition(driver_trip, current, me):
-            continue  # seats full, or a private-ride conflict with the new rider
-        cur_cp = _confirmed_carpool(driver_trip, current, with_geometry=False)
-        preview = _confirmed_carpool(driver_trip, [*current, me], with_geometry=False)
-        # Feasible only if the preview actually seats me.
-        if preview is None or not any(r.id == me.id for r in preview.riders):
-            continue
-        cur_detour = cur_cp.total_detour_minutes if cur_cp and cur_cp.total_detour_minutes else 0.0
-        added = (preview.total_detour_minutes or 0.0) - cur_detour
-        out.append(
-            CandidateDriver(
-                driver_event_id=d_id,
-                driver_username=db.get_username(d_owner),
-                added_minutes=added,
-                preview_carpool=preview,
-                contact=_contact_for_trip(d_id),
-                contacts=_member_contacts(preview, me.id),
-            )
-        )
-    out.sort(key=lambda c: (c.added_minutes if c.added_minutes is not None else 1e9))
-    return CandidatesResponse(candidates=out)
-
-
 class SendRequestBody(BaseModel):
     owner: str                       # the INITIATOR
     rider_event_id: str
@@ -2054,7 +1827,6 @@ class InvitePreview(BaseModel):
     driver_username: str | None = None
     trip: Trip            # the driver's trip (destination, pickup/arrival windows, seats)
     days: list[int]        # the driver's recurrence, so the new rider event matches it
-    is_private: bool
     preview_carpool: Carpool | None = None  # the driver's CURRENT car (confirmed riders only), with real route geometry
     # The driver's own solo route — populated whenever `preview_carpool` isn't
     # (no accepted riders yet), so a freshly-shared code still shows a real
@@ -2098,7 +1870,6 @@ def invite_preview(code: str, owner: str) -> InvitePreview:
     # trip below, needed for the two to land on the same calendar date and
     # actually match (see `_normalize_recurring_trip`'s docstring).
     _owner, days, normalized_trip = db.get_event(target_id)
-    is_private, _code = db.get_event_privacy(target_id)
     # The driver's real, CURRENT car (already-accepted riders only — the
     # redeemer hasn't joined yet, so they're deliberately not in this list)
     # so the redeemer sees the actual route/itinerary they'd be joining, not
@@ -2115,7 +1886,7 @@ def invite_preview(code: str, owner: str) -> InvitePreview:
     contacts = [c for c in (_contact_for_trip(cid) for cid in contact_ids) if c is not None]
     seats_available = max(0, normalized_trip.seats - sum(r.seats for r in accepted))
     return InvitePreview(
-        driver_username=db.get_username(target_owner), trip=target_trip, days=days, is_private=is_private,
+        driver_username=db.get_username(target_owner), trip=target_trip, days=days,
         preview_carpool=preview_cp, solo_route=solo, contacts=contacts,
         seats_available=seats_available,
     )
@@ -2314,53 +2085,6 @@ def route_between(o_lat: float, o_lng: float, d_lat: float, d_lng: float) -> Sol
     except OsrmError:
         duration = None
     return SoloRoute(geometry=geometry, duration_minutes=duration)
-
-
-@app.get("/events/{event_id}/rider-candidates", response_model=CandidatesResponse)
-def event_rider_candidates(event_id: str, owner: str) -> CandidatesResponse:
-    """Riders a driver could invite: people heading the driver's way who fit, with
-    the detour they'd add. Mirror of /candidates, from the driver's side."""
-    ev = db.get_event(event_id)
-    if ev is None or ev[0] != owner:
-        raise HTTPException(404, "no such event for this owner")
-    if ev[2].role != Role.DRIVER:
-        return CandidatesResponse(candidates=[])
-    my_days = ev[1]
-    driver_trip = _named(owner, ev[2])
-    current = _riders_from_requests(db.requests_by_driver_event(event_id, "accepted"))
-    cur_cp = _confirmed_carpool(driver_trip, current, with_geometry=False)
-    cur_detour = cur_cp.total_detour_minutes if cur_cp and cur_cp.total_detour_minutes else 0.0
-
-    out: list[CandidateDriver] = []
-    for r_id, r_owner, r_days, r_trip in db.events_excluding_owner_with_days(owner):
-        if r_trip.role != Role.RIDER:
-            continue
-        # Skip riders already linked to this driver (invited/asked/riding).
-        link = db.request_between(r_id, event_id)
-        if link is not None and link["status"] in ("pending", "accepted"):
-            continue
-        rider = _named(r_owner, r_trip)
-        # Recurrence-aware: a rider who never travels a day this driver
-        # actually drives can't be a candidate at all.
-        if not days_overlap(my_days, driver_trip, r_days, r_trip):
-            continue
-        if not _compatible_addition(driver_trip, current, rider):
-            continue
-        preview = _confirmed_carpool(driver_trip, [*current, rider], with_geometry=False)
-        if preview is None or not any(rr.id == rider.id for rr in preview.riders):
-            continue
-        out.append(
-            CandidateDriver(
-                driver_event_id=r_id,  # here this carries the RIDER event id
-                driver_username=db.get_username(r_owner),
-                added_minutes=(preview.total_detour_minutes or 0.0) - cur_detour,
-                preview_carpool=preview,
-                contact=_contact_for_trip(r_id),
-                contacts=_member_contacts(preview, driver_trip.id),
-            )
-        )
-    out.sort(key=lambda c: (c.added_minutes if c.added_minutes is not None else 1e9))
-    return CandidatesResponse(candidates=out)
 
 
 class MultiPreviewResponse(BaseModel):
