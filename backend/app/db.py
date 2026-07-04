@@ -1024,6 +1024,19 @@ def clear_occurrence_availability(group_event_id: str, owner: str, occ_date: str
         conn.close()
 
 
+def list_exceptions(group_event_id: str) -> list[sqlite3.Row]:
+    """ALL per-date drop-outs for this event — used by the auto-solver to
+    know which specific dates need their own re-solve."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM occurrence_exceptions WHERE group_event_id = ? ORDER BY occ_date, owner",
+            (group_event_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
 def availability_for_date(group_event_id: str, occ_date: str) -> list[sqlite3.Row]:
     """Every per-date availability answer for this event on this date."""
     conn = _connect()

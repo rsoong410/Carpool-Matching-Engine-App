@@ -696,7 +696,9 @@ def create_group_event(body: CreateGroupEventBody) -> GroupEventOut:
         body.ret_leave_at.isoformat() if body.ret_leave_at else None,
         _participant_fields(body.participant),
     )
-    return _group_event_out(db.get_group_event(group_event_id))
+    row = db.get_group_event(group_event_id)
+    _auto_solve(row)
+    return _group_event_out(row)
 
 
 @app.get("/group-events", response_model=GroupEventsResponse)
@@ -782,6 +784,7 @@ def redeem_group_event(body: RedeemGroupEventBody) -> GroupEventOut:
         raise HTTPException(404, "invalid invite code")
     _validate_participant(body.participant, row)
     db.upsert_participant(row["id"], body.owner, _participant_fields(body.participant))
+    _auto_solve(row)
     return _group_event_out(row)
 
 
@@ -801,6 +804,7 @@ def join_group_event(group_event_id: str, body: JoinGroupEventBody) -> GroupEven
         raise HTTPException(403, "you must be a member of this event's group to join it")
     _validate_participant(body.participant, row)
     db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
+    _auto_solve(row)
     return _group_event_out(row)
 
 
@@ -818,6 +822,7 @@ def update_participation(group_event_id: str, body: JoinGroupEventBody) -> Group
         raise HTTPException(404, "you haven't joined this event yet")
     _validate_participant(body.participant, row)
     db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
+    _auto_solve(row)
     return _group_event_out(row)
 
 
@@ -827,7 +832,47 @@ class LeaveGroupEventBody(BaseModel):
 
 @app.post("/group-events/{group_event_id}/leave")
 def leave_group_event(group_event_id: str, body: LeaveGroupEventBody) -> dict[str, bool]:
-    return {"left": db.set_participant_status(group_event_id, body.owner, "left")}
+    left = db.set_participant_status(group_event_id, body.owner, "left")
+    if left:
+        row = db.get_group_event(group_event_id)
+        if row is not None:
+            _auto_solve(row)
+    return {"left": left}
+
+
+class VolunteerBody(BaseModel):
+    owner: str
+    leg: str              # 'outbound' | 'return'
+    volunteering: bool    # True = raise your hand; False = lower it
+
+
+@app.post("/group-events/{group_event_id}/volunteer", response_model=GroupEventOut)
+def volunteer_to_drive(group_event_id: str, body: VolunteerBody) -> GroupEventOut:
+    """Raise (or lower) your hand to drive one leg. Volunteering implies
+    ability — it also switches on that leg's can-drive. The assignment
+    re-runs immediately; the solver honors an explicit preference outright
+    (see group_matcher's policy), so a volunteer with a workable schedule
+    becomes the driver."""
+    if body.leg not in ("outbound", "return"):
+        raise HTTPException(422, "leg must be 'outbound' or 'return'")
+    row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, body.owner)
+    if row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    if body.leg == "return" and not row["two_way"]:
+        raise HTTPException(422, "this event has no return leg")
+    fields = {}
+    if body.leg == "outbound":
+        fields["prefers_drive_out"] = int(body.volunteering)
+        if body.volunteering:
+            fields["can_drive_out"] = 1
+    else:
+        fields["prefers_drive_ret"] = int(body.volunteering)
+        if body.volunteering:
+            fields["can_drive_ret"] = 1
+    db.upsert_participant(group_event_id, body.owner, fields)
+    _auto_solve(row)
+    return _group_event_out(row)
 
 
 class InviteToEventBody(BaseModel):
@@ -880,6 +925,7 @@ def respond_event_invite(group_event_id: str, body: RespondEventInviteBody) -> G
     _validate_participant(body.participant, row)
     db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
     db.set_event_invite_status(group_event_id, body.owner, "accepted")
+    _auto_solve(row)
     return _group_event_out(row)
 
 
@@ -1029,6 +1075,35 @@ class ProposedLegOut(BaseModel):
     unmatched_owners: list[str] = []  # joined this leg, but nobody could carry them and they can't drive
 
 
+def _persisted_leg_structure(group_event_id: str, leg: str, occ_date: str | None):
+    """The latest persisted generation's shape, as a comparable value:
+    who drives, who sits where, in what order. None when never solved."""
+    generation = db.latest_generation(group_event_id, leg, occ_date)
+    if generation == 0:
+        return None
+    struct = []
+    for a_row in db.get_assignments(group_event_id, leg, occ_date, generation):
+        members = tuple(sorted(
+            (m["owner"], m["seat_role"], m["pickup_order"] if m["pickup_order"] is not None else -1)
+            for m in db.assignment_members(a_row["id"])
+        ))
+        struct.append((a_row["driver_owner"], members))
+    return tuple(sorted(struct))
+
+
+def _cars_structure(cars_for_db) -> tuple:
+    return tuple(sorted(
+        (
+            car["driver_owner"],
+            tuple(sorted(
+                (m["owner"], m["seat_role"], m["pickup_order"] if m["pickup_order"] is not None else -1)
+                for m in car["members"]
+            )),
+        )
+        for car in cars_for_db
+    ))
+
+
 def _solve_and_persist_leg(
     ge_row, leg: str, occ_date: str | None, exclude_as_driver: frozenset[str] = frozenset()
 ) -> ProposedLegOut | None:
@@ -1055,6 +1130,16 @@ def _solve_and_persist_leg(
         }
         for car in result.cars
     ]
+    # Churn guard: with assignment now re-run automatically on every edit,
+    # persisting a fresh generation each time would wipe everyone's
+    # accept/decline responses even when NOTHING about the plan changed.
+    # If the solved shape is identical to what's already persisted, keep the
+    # existing generation (and everyone's answers) and just view it.
+    if _cars_structure(cars_for_db) == _persisted_leg_structure(ge_row["id"], leg, occ_date):
+        existing = _leg_out_from_latest_generation(ge_row, leg, occ_date)
+        if existing is not None:
+            existing.unmatched_owners = result.unmatched_owners
+            return existing
     generation = db.create_assignment_generation(ge_row["id"], leg, occ_date, cars_for_db)
     assignment_rows = db.get_assignments(ge_row["id"], leg, occ_date, generation)
     cars_out = []
@@ -1081,6 +1166,33 @@ class ProposeGroupEventBody(BaseModel):
 class ProposeGroupEventResponse(BaseModel):
     outbound: ProposedLegOut | None = None
     return_leg: ProposedLegOut | None = None
+
+
+def _auto_solve(ge_row) -> None:
+    """Re-run assignment after ANY participant-shaped change (join, leave,
+    edit, volunteer, invite-accept) — the app decides who drives, nobody
+    pushes a button. Solves the series-wide default for each leg, then every
+    specific date that has its own answers (skips or availability), since
+    those are the only dates whose outcome can differ from the default.
+
+    Deliberately non-fatal: joining an event must never 5xx because the
+    solver found nothing workable — "no feasible plan" persists as an empty
+    proposal, and a genuine solver error just leaves the previous plan in
+    place. O(participants² · legs · dates-with-overrides) per write with
+    in-process routing — fine at this app's scale.
+    """
+    try:
+        _solve_and_persist_leg(ge_row, "outbound", None)
+        if ge_row["two_way"]:
+            _solve_and_persist_leg(ge_row, "return", None)
+        dates = {r["occ_date"] for r in db.list_exceptions(ge_row["id"])}
+        dates |= {r["occ_date"] for r in db.list_availability(ge_row["id"])}
+        for occ_date in sorted(dates):
+            _solve_and_persist_leg(ge_row, "outbound", occ_date)
+            if ge_row["two_way"]:
+                _solve_and_persist_leg(ge_row, "return", occ_date)
+    except Exception:  # noqa: BLE001 — see docstring
+        pass
 
 
 @app.post("/group-events/{group_event_id}/propose", response_model=ProposeGroupEventResponse)

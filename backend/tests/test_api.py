@@ -396,6 +396,69 @@ def test_update_participation_changes_own_join_but_requires_having_joined():
     assert mine["can_drive_out"] is True and mine["seats"] == 4
 
 
+def test_assignment_runs_automatically_no_propose_needed():
+    """The app decides who drives on its own: after a plain create+join,
+    the current assignment is already there to view — nobody ever calls
+    /propose."""
+    a = client.post("/signup", json={"username": f"auto-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"auto-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275),
+    })
+
+    view = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": b["token"]}).json()
+    assert view["outbound"] is not None
+    owners = {m["owner"] for car in view["outbound"]["cars"] for m in car["members"]}
+    assert owners == {a["token"], b["token"]}
+    assert {c["driver_owner"] for c in view["outbound"]["cars"]} == {a["token"]}
+
+
+def test_volunteering_flips_the_driver_and_identical_resolves_keep_answers():
+    """Volunteering re-runs assignment and wins the seat; meanwhile edits
+    that DON'T change the plan keep the same generation, so accept/decline
+    answers survive them."""
+    a = client.post("/signup", json={"username": f"vol-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"vol-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275, can_drive=True, seats=3),
+    })
+
+    view = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": a["token"]}).json()
+    first_driver = view["outbound"]["cars"][0]["driver_owner"]
+    other = b["token"] if first_driver == a["token"] else a["token"]
+
+    # a accepts their seat in the current plan.
+    my_car = view["outbound"]["cars"][0]
+    client.post(f"/assignments/{my_car['id']}/respond", json={"owner": a["token"], "decision": "accept"})
+    gen_before = view["outbound"]["generation"]
+
+    # An identical participation re-save changes nothing: same generation,
+    # a's acceptance still recorded.
+    client.patch(f"/group-events/{ge['id']}/participation", json={
+        "owner": b["token"],
+        "participant": _participant(37.7570, -122.4275, can_drive=True, seats=3),
+    })
+    view = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": a["token"]}).json()
+    assert view["outbound"]["generation"] == gen_before
+    a_member = next(m for car in view["outbound"]["cars"] for m in car["members"] if m["owner"] == a["token"])
+    assert a_member["response"] == "accepted"
+
+    # The OTHER family volunteers — the solver honors the raised hand.
+    client.post(f"/group-events/{ge['id']}/volunteer", json={
+        "owner": other, "leg": "outbound", "volunteering": True,
+    })
+    view = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": a["token"]}).json()
+    assert {c["driver_owner"] for c in view["outbound"]["cars"]} == {other}
+
+
 def test_group_members_see_posted_events_as_invitations():
     """An event posted to a group shows up for EVERY member — joined for the
     poster, `joined: false` (an invitation) for members who haven't joined.
