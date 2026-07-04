@@ -614,6 +614,76 @@ def test_unskip_restores_participant():
     assert c["token"] in restored_owners
 
 
+def test_event_invite_lifecycle_accept_joins_with_own_participation():
+    """Share an event straight to a friend: they see it (with a full preview)
+    in their invite inbox, accept with their OWN participation, and appear in
+    the participants list — no code typed anywhere."""
+    a = client.post("/signup", json={"username": f"evi-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"evi-b-{os.getpid()}", "password": "secret"}).json()
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    client.post("/friends/redeem", json={"owner": b["token"], "code": code})
+
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    r = client.post(f"/group-events/{ge['id']}/invite", json={
+        "owner": a["token"], "to_owners": [b["token"]],
+    })
+    assert r.status_code == 200 and r.json()["invited"] == 1
+
+    inbox = client.get("/group-events/invites", params={"owner": b["token"]}).json()["invites"]
+    assert len(inbox) == 1
+    assert inbox[0]["from_username"] == a["username"]
+    assert inbox[0]["group_event"]["id"] == ge["id"]           # full preview rides along
+    assert inbox[0]["group_event"]["destination"]["label"] == PARK["label"]
+
+    accepted = client.post(f"/group-events/{ge['id']}/invite/respond", json={
+        "owner": b["token"], "decision": "accept",
+        "participant": _participant(37.7585, -122.4280),
+    }).json()
+    assert any(p["owner"] == b["token"] for p in accepted["participants"])
+    # Decided — gone from the inbox.
+    assert client.get("/group-events/invites", params={"owner": b["token"]}).json()["invites"] == []
+
+
+def test_event_invite_decline_and_gates():
+    """Declining clears the invite; accepting without participation 422s;
+    non-friends can't be invited; non-participants can't invite."""
+    a = client.post("/signup", json={"username": f"evg-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"evg-b-{os.getpid()}", "password": "secret"}).json()
+    stranger = client.post("/signup", json={"username": f"evg-s-{os.getpid()}", "password": "secret"}).json()
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    client.post("/friends/redeem", json={"owner": b["token"], "code": code})
+    ge = client.post("/group-events", json=_group_event_body(a["token"])).json()
+
+    # Only friends can be invited.
+    assert client.post(f"/group-events/{ge['id']}/invite", json={
+        "owner": a["token"], "to_owners": [stranger["token"]],
+    }).status_code == 403
+    # Only a joined participant can invite.
+    assert client.post(f"/group-events/{ge['id']}/invite", json={
+        "owner": b["token"], "to_owners": [a["token"]],
+    }).status_code == 404
+
+    client.post(f"/group-events/{ge['id']}/invite", json={"owner": a["token"], "to_owners": [b["token"]]})
+    # Accept without participation is rejected; the invite survives.
+    assert client.post(f"/group-events/{ge['id']}/invite/respond", json={
+        "owner": b["token"], "decision": "accept",
+    }).status_code == 422
+    # Decline clears it.
+    client.post(f"/group-events/{ge['id']}/invite/respond", json={
+        "owner": b["token"], "decision": "decline",
+    })
+    assert client.get("/group-events/invites", params={"owner": b["token"]}).json()["invites"] == []
+    # Deciding twice is a 404 (nothing pending anymore)...
+    assert client.post(f"/group-events/{ge['id']}/invite/respond", json={
+        "owner": b["token"], "decision": "decline",
+    }).status_code == 404
+    # ...but a RE-invite resets it to pending.
+    client.post(f"/group-events/{ge['id']}/invite", json={"owner": a["token"], "to_owners": [b["token"]]})
+    assert len(client.get("/group-events/invites", params={"owner": b["token"]}).json()["invites"]) == 1
+
+
 def test_availability_no_flips_that_dates_driver_only():
     """The series driver says "can't drive that day" — that date's proposal
     picks someone else; the series-wide default is untouched."""

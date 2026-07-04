@@ -712,6 +712,38 @@ def list_group_events(owner: str) -> GroupEventsResponse:
     return GroupEventsResponse(group_events=[_group_event_out(g) for g in db.list_group_events_for_owner(owner)])
 
 
+class EventInviteOut(BaseModel):
+    """One pending invite in the invitee's inbox — carries the FULL event so
+    they can preview what they'd be joining before entering their own
+    participation (same show-before-committing idea as the code-redeem
+    preview)."""
+
+    from_owner: str
+    from_username: str | None = None
+    group_event: GroupEventOut
+
+
+class EventInvitesResponse(BaseModel):
+    invites: list[EventInviteOut]
+
+
+# NOTE: declared BEFORE GET /group-events/{group_event_id}, or FastAPI would
+# capture the literal path segment "invites" as an event id.
+@app.get("/group-events/invites", response_model=EventInvitesResponse)
+def list_event_invites(owner: str) -> EventInvitesResponse:
+    """Event invites waiting on MY decision, each with a full event preview."""
+    invites = []
+    for row in db.list_event_invites_for(owner):
+        ge_row = db.get_group_event(row["group_event_id"])
+        if ge_row is None:
+            continue  # the event vanished — nothing to accept anymore
+        invites.append(EventInviteOut(
+            from_owner=row["from_owner"], from_username=db.get_username(row["from_owner"]),
+            group_event=_group_event_out(ge_row),
+        ))
+    return EventInvitesResponse(invites=invites)
+
+
 @app.get("/group-events/{group_event_id}", response_model=GroupEventOut)
 def get_group_event(group_event_id: str, owner: str) -> GroupEventOut:
     row = db.get_group_event(group_event_id)
@@ -783,6 +815,59 @@ class LeaveGroupEventBody(BaseModel):
 @app.post("/group-events/{group_event_id}/leave")
 def leave_group_event(group_event_id: str, body: LeaveGroupEventBody) -> dict[str, bool]:
     return {"left": db.set_participant_status(group_event_id, body.owner, "left")}
+
+
+class InviteToEventBody(BaseModel):
+    owner: str
+    to_owners: list[str]  # friends to invite
+
+
+@app.post("/group-events/{group_event_id}/invite")
+def invite_friends_to_event(group_event_id: str, body: InviteToEventBody) -> dict[str, int]:
+    """Share an event straight to chosen FRIENDS — each gets a pending invite
+    they can preview and accept with their own participation (no code to
+    type). Only a joined participant may invite, and only their friends."""
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, body.owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    for to in body.to_owners:
+        if not db.are_friends(body.owner, to):
+            raise HTTPException(403, f"you can only invite friends (not {db.get_username(to) or 'that account'})")
+    for to in body.to_owners:
+        db.create_event_invite(group_event_id, body.owner, to)
+    return {"invited": len(body.to_owners)}
+
+
+class RespondEventInviteBody(BaseModel):
+    owner: str
+    decision: str                          # 'accept' | 'decline'
+    participant: ParticipantIn | None = None  # required on accept
+
+
+@app.post("/group-events/{group_event_id}/invite/respond", response_model=GroupEventOut | None)
+def respond_event_invite(group_event_id: str, body: RespondEventInviteBody) -> GroupEventOut | None:
+    """Decide a pending event invite. Accepting requires the invitee's own
+    participation (origin/windows/can-drive) and joins them exactly like
+    redeeming a code — the invite row is the authorization instead of the
+    code. Declining just clears it from the inbox (re-invitable later)."""
+    if body.decision not in ("accept", "decline"):
+        raise HTTPException(422, "decision must be 'accept' or 'decline'")
+    invite = db.get_event_invite(group_event_id, body.owner)
+    if invite is None or invite["status"] != "pending":
+        raise HTTPException(404, "no pending invite to this event for this owner")
+    if body.decision == "decline":
+        db.set_event_invite_status(group_event_id, body.owner, "declined")
+        return None
+    if body.participant is None:
+        raise HTTPException(422, "accepting requires your participation details")
+    row = db.get_group_event(group_event_id)
+    if row is None:
+        raise HTTPException(404, "this event no longer exists")
+    _validate_participant(body.participant, bool(row["two_way"]))
+    db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
+    db.set_event_invite_status(group_event_id, body.owner, "accepted")
+    return _group_event_out(row)
 
 
 # --- Propose-then-confirm: role-as-output solver ----------------------------

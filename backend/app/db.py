@@ -445,6 +445,20 @@ def init_db() -> None:
                    PRIMARY KEY (thread_kind, thread_key, owner)
                )"""
         )
+        # Direct friend-to-friend event invites: a participant shares their
+        # event straight to chosen friends (no code to type). The invite row
+        # itself is the authorization to join — accepting supplies the
+        # invitee's own participation, exactly like redeeming a code does.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS event_invites (
+                   group_event_id TEXT NOT NULL,
+                   from_owner     TEXT NOT NULL,
+                   to_owner       TEXT NOT NULL,
+                   status         TEXT NOT NULL DEFAULT 'pending',  -- 'pending'|'accepted'|'declined'
+                   created_at     TEXT NOT NULL,
+                   PRIMARY KEY (group_event_id, to_owner)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2267,5 +2281,61 @@ def share_group_event(a: str, b: str) -> bool:
             (b, a),
         ).fetchone()
         return row is not None
+    finally:
+        conn.close()
+
+
+# --- Friend-direct event invites ---------------------------------------------
+def create_event_invite(group_event_id: str, from_owner: str, to_owner: str) -> None:
+    """Invite one friend to an event. Re-inviting (even after a decline)
+    resets the invite to pending — plans change, asking again is legitimate."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT INTO event_invites (group_event_id, from_owner, to_owner, status, created_at)
+               VALUES (?,?,?,'pending',?)
+               ON CONFLICT (group_event_id, to_owner) DO UPDATE SET
+                   from_owner = excluded.from_owner, status = 'pending',
+                   created_at = excluded.created_at""",
+            (group_event_id, from_owner, to_owner, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def list_event_invites_for(owner: str, status: str = "pending") -> list[sqlite3.Row]:
+    """Invites waiting on `owner`'s decision, newest first."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            """SELECT * FROM event_invites WHERE to_owner = ? AND status = ?
+               ORDER BY created_at DESC""",
+            (owner, status),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_event_invite(group_event_id: str, to_owner: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM event_invites WHERE group_event_id = ? AND to_owner = ?",
+            (group_event_id, to_owner),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def set_event_invite_status(group_event_id: str, to_owner: str, status: str) -> bool:
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            "UPDATE event_invites SET status = ? WHERE group_event_id = ? AND to_owner = ?",
+            (status, group_event_id, to_owner),
+        )
+        conn.commit()
+        return cur.rowcount > 0
     finally:
         conn.close()
