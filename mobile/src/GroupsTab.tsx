@@ -12,18 +12,20 @@ import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleShe
 import { EditParticipationModal } from './EditParticipationModal';
 import { GroupEventDetail } from './GroupEventDetail';
 import { GroupEventForm } from './GroupEventForm';
-import { Group, GroupEvent } from './types';
+import { ChatThread, Group, GroupEvent } from './types';
 
 function GroupDetail({
   group,
   meId,
   onClose,
   onLeaveOrRemove,
+  onOpenChat,
 }: {
   group: Group;
   meId: string;
   onClose: () => void;
   onLeaveOrRemove: (memberOwner: string) => Promise<void>;
+  onOpenChat: (thread: ChatThread, title: string) => void;
 }) {
   const [copied, setCopied] = useState(false);
   const iAmOwner = group.owner === meId;
@@ -65,6 +67,12 @@ function GroupDetail({
             </Pressable>
           </View>
         </View>
+        <Pressable
+          onPress={() => { onClose(); onOpenChat({ kind: 'group', groupId: group.id }, group.name); }}
+          style={styles.groupChatBtn}
+        >
+          <Text style={styles.groupChatBtnText}>💬 Group chat</Text>
+        </Pressable>
         <Text style={styles.sectionLabel}>{group.members.length} member{group.members.length === 1 ? '' : 's'}</Text>
         <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
           {group.members.map((m) => {
@@ -99,6 +107,7 @@ export function GroupsTab({
   groupEventsLoading,
   onGroupEventChanged,
   onLeaveGroupEvent,
+  onOpenChat,
 }: {
   groups: Group[];
   loading: boolean;
@@ -112,6 +121,7 @@ export function GroupsTab({
   // returned event (it's already the full up-to-date object).
   onGroupEventChanged: (ge: GroupEvent) => void;
   onLeaveGroupEvent: (groupEventId: string) => Promise<void>;
+  onOpenChat: (thread: ChatThread, title: string) => void;
 }) {
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -264,6 +274,7 @@ export function GroupsTab({
         <GroupDetail
           group={liveViewing}
           meId={meId}
+          onOpenChat={onOpenChat}
           onClose={() => setViewing(null)}
           onLeaveOrRemove={async (memberOwner) => {
             await onLeaveOrRemove(liveViewing.id, memberOwner);
@@ -286,6 +297,11 @@ const styles = StyleSheet.create({
   mintedBox: { marginHorizontal: 16, backgroundColor: '#eef2ff', borderRadius: 10, padding: 12 },
   mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  groupChatBtn: {
+    marginTop: 12, backgroundColor: '#3B6FF0', borderRadius: 12,
+    paddingVertical: 11, alignItems: 'center',
+  },
+  groupChatBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   linkText: { fontSize: 14, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   inviteBtn: { backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
   inviteBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },

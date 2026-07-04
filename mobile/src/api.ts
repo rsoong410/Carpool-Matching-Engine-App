@@ -16,6 +16,7 @@ import { Platform } from 'react-native';
 import {
   CandidateDriver,
   ChatSummary,
+  ChatThread,
   DoneConfirmation,
   EditNotice,
   EventOut,
@@ -624,19 +625,24 @@ export async function cancelRequest(
   }
 }
 
-// --- chat (a persistent conversation per COUNTERPART, not per request) -----
-/** Read the full conversation with one other account, spanning every ride
- * request that ever linked the two of you. */
-export async function getChatMessages(owner: string, counterpartOwner: string): Promise<Message[]> {
-  const res = await fetch(
-    `${BASE_URL}/chats/${counterpartOwner}/messages?owner=${encodeURIComponent(owner)}`,
-  );
+// --- chat (direct person-to-person threads + group rooms) -------------------
+function threadPath(thread: ChatThread): string {
+  return thread.kind === 'direct'
+    ? `/chats/${encodeURIComponent(thread.counterpartOwner)}/messages`
+    : `/groups/${encodeURIComponent(thread.groupId)}/messages`;
+}
+
+/** Read one conversation (a direct thread or a group room). Opening it also
+ * marks it read server-side. */
+export async function getChatMessages(owner: string, thread: ChatThread): Promise<Message[]> {
+  const res = await fetch(`${BASE_URL}${threadPath(thread)}?owner=${encodeURIComponent(owner)}`);
   if (!res.ok) throw new Error(`Loading messages failed (${res.status})`);
   const body = (await res.json()) as { messages: Message[] };
   return body.messages;
 }
 
-/** My chat inbox: all conversations + total unread (for the header badge). */
+/** My chat inbox: all conversations (direct + group rooms) + total unread
+ * (for the header badge). */
 export async function getChats(
   owner: string,
 ): Promise<{ chats: ChatSummary[]; total_unread: number }> {
@@ -645,14 +651,13 @@ export async function getChats(
   return (await res.json()) as { chats: ChatSummary[]; total_unread: number };
 }
 
-/** Post a chat message in the conversation with one other account — attaches
- * to whichever request between you is most recent. */
+/** Post a message to one conversation (direct thread or group room). */
 export async function sendChatMessage(
   owner: string,
-  counterpartOwner: string,
+  thread: ChatThread,
   body: string,
 ): Promise<Message> {
-  const res = await fetch(`${BASE_URL}/chats/${counterpartOwner}/messages`, {
+  const res = await fetch(`${BASE_URL}${threadPath(thread)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ owner, body }),

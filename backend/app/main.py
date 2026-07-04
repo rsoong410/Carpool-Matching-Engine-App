@@ -2622,43 +2622,96 @@ def post_message(request_id: str, body: SendMessageBody) -> MessageOut:
     return _message_out(row, body.owner)
 
 
-@app.get("/chats/{counterpart_owner}/messages", response_model=MessagesResponse)
-def get_chat_with(counterpart_owner: str, owner: str) -> MessagesResponse:
-    """The FULL conversation with one other account, spanning every ride
-    request that ever linked the two of you — a chat is a relationship
-    between two people, not a single ride, so asking the same driver again
-    later continues this same thread instead of starting a new empty one.
-    """
-    msgs = [_message_out(m, owner) for m in db.messages_between_owners(owner, counterpart_owner)]
-    db.mark_read_between(owner, counterpart_owner)
-    return MessagesResponse(messages=msgs)
+# --- thread-keyed chat: group rooms + direct conversations ------------------
+class ChatMessageOut(BaseModel):
+    """One chat message on the NEW thread-keyed storage (`mine` = I sent it).
+    `sender_username` matters in group rooms, where many people write."""
+
+    id: str
+    sender_owner: str
+    sender_username: str | None = None
+    body: str
+    created_at: str
+    mine: bool
 
 
-@app.post("/chats/{counterpart_owner}/messages", response_model=MessageOut)
-def post_chat_with(counterpart_owner: str, body: SendMessageBody) -> MessageOut:
-    """Send a message in the conversation with one other account — attaches
-    to whichever request between you is most recent (chat needs some request
-    row to live on; which one is an implementation detail the reader never
-    sees, since messages are always read back as one combined thread)."""
-    request_id = db.latest_request_id_between(body.owner, counterpart_owner)
-    if request_id is None:
-        raise HTTPException(404, "no request has ever linked these two accounts")
+class ChatMessagesResponse(BaseModel):
+    messages: list[ChatMessageOut]
+
+
+def _chat_message_out(row, owner: str) -> ChatMessageOut:
+    return ChatMessageOut(
+        id=row["id"], sender_owner=row["sender_owner"],
+        sender_username=db.get_username(row["sender_owner"]),
+        body=row["body"], created_at=row["created_at"],
+        mine=row["sender_owner"] == owner,
+    )
+
+
+def _can_direct_chat(a: str, b: str) -> bool:
+    """Two people may chat directly when they're actually connected: friends,
+    co-members of a group, or joined participants of a common event. Total
+    strangers can't cold-message each other."""
+    return db.are_friends(a, b) or db.share_group(a, b) or db.share_group_event(a, b)
+
+
+@app.get("/chats/{counterpart_owner}/messages", response_model=ChatMessagesResponse)
+def get_chat_with(counterpart_owner: str, owner: str) -> ChatMessagesResponse:
+    """The full conversation with one other person — a chat is a relationship
+    between two people, one thread per pair, ever."""
+    if not _can_direct_chat(owner, counterpart_owner):
+        raise HTTPException(403, "you can only chat with friends or people in your groups/events")
+    key = db.direct_thread_key(owner, counterpart_owner)
+    msgs = [_chat_message_out(m, owner) for m in db.list_chat_messages("direct", key)]
+    db.mark_chat_read("direct", key, owner)
+    return ChatMessagesResponse(messages=msgs)
+
+
+@app.post("/chats/{counterpart_owner}/messages", response_model=ChatMessageOut)
+def post_chat_with(counterpart_owner: str, body: SendMessageBody) -> ChatMessageOut:
+    """Send a direct message to one other person."""
+    if not _can_direct_chat(body.owner, counterpart_owner):
+        raise HTTPException(403, "you can only chat with friends or people in your groups/events")
     text = body.body.strip()
     if not text:
         raise HTTPException(422, "message body is empty")
-    row = db.add_message(request_id, body.owner, text)
-    return _message_out(row, body.owner)
+    key = db.direct_thread_key(body.owner, counterpart_owner)
+    row = db.add_chat_message("direct", key, body.owner, text)
+    return _chat_message_out(row, body.owner)
+
+
+@app.get("/groups/{group_id}/messages", response_model=ChatMessagesResponse)
+def get_group_messages(group_id: str, owner: str) -> ChatMessagesResponse:
+    """The group's shared chat room — members only."""
+    if not db.is_group_member(group_id, owner):
+        raise HTTPException(403, "you are not a member of this group")
+    msgs = [_chat_message_out(m, owner) for m in db.list_chat_messages("group", group_id)]
+    db.mark_chat_read("group", group_id, owner)
+    return ChatMessagesResponse(messages=msgs)
+
+
+@app.post("/groups/{group_id}/messages", response_model=ChatMessageOut)
+def post_group_message(group_id: str, body: SendMessageBody) -> ChatMessageOut:
+    """Send a message to the group's shared chat room — members only."""
+    if not db.is_group_member(group_id, body.owner):
+        raise HTTPException(403, "you are not a member of this group")
+    text = body.body.strip()
+    if not text:
+        raise HTTPException(422, "message body is empty")
+    row = db.add_chat_message("group", group_id, body.owner, text)
+    return _chat_message_out(row, body.owner)
 
 
 class ChatSummary(BaseModel):
-    """One conversation in the chat inbox — keyed by the OTHER ACCOUNT, not
-    by any single ride request (see the chat-by-counterpart functions in
-    db.py). Asking the same person again later continues this same entry
-    instead of starting a new, empty-looking one."""
+    """One conversation in the chat inbox — a DIRECT thread (keyed by the
+    other person) or a GROUP room (keyed by the group). Exactly one of
+    counterpart_owner / group_id is set, per `kind`."""
 
-    counterpart_owner: str
+    kind: str                                  # 'direct' | 'group'
+    counterpart_owner: str | None = None       # direct threads
     counterpart_username: str | None = None
-    status: str                       # the most recent linking request's status
+    group_id: str | None = None                # group rooms
+    group_name: str | None = None
     last_body: str | None = None
     last_at: str | None = None
     unread: int = 0
@@ -2671,31 +2724,24 @@ class ChatsResponse(BaseModel):
 
 @app.get("/chats", response_model=ChatsResponse)
 def list_chats(owner: str) -> ChatsResponse:
-    """All my conversations, most recently active first, each with its
-    unread count — drives the chat inbox/badge. One entry per COUNTERPART
-    (combining every request that ever linked the two of us), not per
-    individual ride request.
-    """
-    seen: set[str] = set()
+    """All my conversations (direct + group rooms), most recently active
+    first, each with its unread count — drives the chat inbox/badge."""
     chats: list[ChatSummary] = []
-    for r in db.requests_for_owner(owner):  # newest request first
-        counterpart = r["driver_owner"] if owner == r["rider_owner"] else r["rider_owner"]
-        if counterpart in seen:
-            continue
-        seen.add(counterpart)
-        # The most recent MESSAGE might actually be on an older request with
-        # this same counterpart (e.g. they just replied in an older thread),
-        # so look across every request between us, not just this newest one.
-        all_msgs = db.messages_between_owners(owner, counterpart)
-        if not all_msgs:
-            continue  # no messages with this person at all — not a conversation
-        last = all_msgs[-1]
-        chats.append(ChatSummary(
-            counterpart_owner=counterpart,
-            counterpart_username=db.get_username(counterpart),
-            status=r["status"],
-            last_body=last["body"], last_at=last["created_at"],
-            unread=db.unread_count_between(owner, counterpart),
-        ))
-    chats.sort(key=lambda c: c.last_at or "", reverse=True)
+    for t in db.list_chat_threads(owner):
+        msgs = db.list_chat_messages(t["kind"], t["key"])
+        last = msgs[-1] if msgs else None
+        summary = ChatSummary(
+            kind=t["kind"],
+            last_body=last["body"] if last else None,
+            last_at=last["created_at"] if last else None,
+            unread=db.chat_unread_count(t["kind"], t["key"], owner),
+        )
+        if t["kind"] == "direct":
+            summary.counterpart_owner = t["counterpart_owner"]
+            summary.counterpart_username = db.get_username(t["counterpart_owner"])
+        else:
+            group = db.get_group(t["key"])
+            summary.group_id = t["key"]
+            summary.group_name = group["name"] if group else None
+        chats.append(summary)
     return ChatsResponse(chats=chats, total_unread=sum(c.unread for c in chats))

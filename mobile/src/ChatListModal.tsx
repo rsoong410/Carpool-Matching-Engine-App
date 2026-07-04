@@ -5,7 +5,7 @@
 
 import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
-import { ChatSummary } from './types';
+import { ChatSummary, ChatThread } from './types';
 
 function ago(iso: string | null): string {
   if (!iso) return '';
@@ -24,7 +24,7 @@ export function ChatListModal({
 }: {
   visible: boolean;
   chats: ChatSummary[];
-  onOpen: (counterpartOwner: string, title: string) => void;
+  onOpen: (thread: ChatThread, title: string) => void;
   onClose: () => void;
 }) {
   return (
@@ -43,34 +43,39 @@ export function ChatListModal({
               No conversations yet. Message a driver or rider to start one.
             </Text>
           ) : (
-            chats.map((c) => (
-              <Pressable
-                key={c.counterpart_owner}
-                onPress={() => onOpen(c.counterpart_owner, c.counterpart_username ?? 'Chat')}
-                style={styles.row}
-              >
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.name} numberOfLines={1}>
-                    {c.counterpart_username ?? 'Someone'}
-                    {c.status === 'accepted' ? ' · ✓ riding'
-                      : c.status === 'pending' ? ' · ⏳ pending'
-                      : c.status === 'cancelled' ? ' · cancelled'
-                      : c.status === 'declined' ? ' · declined' : ''}
-                  </Text>
-                  <Text style={[styles.preview, c.unread > 0 && styles.previewUnread]} numberOfLines={1}>
-                    {c.last_body ?? ''}
-                  </Text>
-                </View>
-                <View style={styles.meta}>
-                  <Text style={styles.time}>{ago(c.last_at)}</Text>
-                  {c.unread > 0 && (
-                    <View style={styles.badge}>
-                      <Text style={styles.badgeText}>{c.unread}</Text>
-                    </View>
-                  )}
-                </View>
-              </Pressable>
-            ))
+            chats.map((c) => {
+              const isGroup = c.kind === 'group';
+              const title = isGroup
+                ? c.group_name ?? 'Group chat'
+                : c.counterpart_username ?? 'Someone';
+              const thread: ChatThread = isGroup
+                ? { kind: 'group', groupId: c.group_id! }
+                : { kind: 'direct', counterpartOwner: c.counterpart_owner! };
+              return (
+                <Pressable
+                  key={isGroup ? `g-${c.group_id}` : `d-${c.counterpart_owner}`}
+                  onPress={() => onOpen(thread, title)}
+                  style={styles.row}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.name} numberOfLines={1}>
+                      {isGroup ? '👪 ' : ''}{title}
+                    </Text>
+                    <Text style={[styles.preview, c.unread > 0 && styles.previewUnread]} numberOfLines={1}>
+                      {c.last_body ?? ''}
+                    </Text>
+                  </View>
+                  <View style={styles.meta}>
+                    <Text style={styles.time}>{ago(c.last_at)}</Text>
+                    {c.unread > 0 && (
+                      <View style={styles.badge}>
+                        <Text style={styles.badgeText}>{c.unread}</Text>
+                      </View>
+                    )}
+                  </View>
+                </Pressable>
+              );
+            })
           )}
         </ScrollView>
       </View>

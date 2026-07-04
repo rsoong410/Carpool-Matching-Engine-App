@@ -125,17 +125,24 @@ export interface ChatTarget {
   status: 'pending' | 'accepted';
 }
 
-/** One conversation in the chat inbox — keyed by the OTHER ACCOUNT, not by
- * any single ride request (asking the same person again later continues
- * this same entry instead of starting a new one). */
+/** One conversation in the chat inbox — a DIRECT thread (keyed by the other
+ * person) or a GROUP room (keyed by the group). Exactly one of
+ * counterpart_owner / group_id is set, per `kind`. */
 export interface ChatSummary {
-  counterpart_owner: string;
+  kind: 'direct' | 'group';
+  counterpart_owner: string | null;
   counterpart_username: string | null;
-  status: RequestStatus; // the most recent linking request's status
+  group_id: string | null;
+  group_name: string | null;
   last_body: string | null;
   last_at: string | null;
   unread: number;
 }
+
+/** Which conversation a ChatModal is showing. */
+export type ChatThread =
+  | { kind: 'direct'; counterpartOwner: string }
+  | { kind: 'group'; groupId: string };
 
 /** One driver a rider has asked, and where that ask stands. */
 export interface OutgoingRequest {
@@ -173,8 +180,8 @@ export interface RequestOut {
 /** One chat message (from the reader's point of view). */
 export interface Message {
   id: string;
-  request_id: string; // which specific request this was posted on
-  sender_username: string | null;
+  sender_owner: string;
+  sender_username: string | null; // shown per-bubble in group rooms
   body: string;
   created_at: string; // ISO datetime
   mine: boolean; // true if the reader sent it

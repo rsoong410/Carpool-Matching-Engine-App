@@ -421,6 +421,30 @@ def init_db() -> None:
                    PRIMARY KEY (group_event_id, owner, occ_date)
                )"""
         )
+        # Thread-keyed chat, decoupled from the legacy per-request `messages`
+        # table: a thread is either a GROUP's shared room (thread_key =
+        # group_id) or a DIRECT person-to-person conversation (thread_key =
+        # the sorted 'a|b' owner pair — one thread per pair, ever, no matter
+        # how people are connected).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS chat_messages (
+                   id           TEXT PRIMARY KEY,
+                   thread_kind  TEXT NOT NULL,   -- 'group' | 'direct'
+                   thread_key   TEXT NOT NULL,   -- group_id, or sorted 'a|b' owner pair
+                   sender_owner TEXT NOT NULL,
+                   body         TEXT NOT NULL,
+                   created_at   TEXT NOT NULL    -- ISO timestamp, for ordering
+               )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS chat_reads (
+                   thread_kind  TEXT NOT NULL,
+                   thread_key   TEXT NOT NULL,
+                   owner        TEXT NOT NULL,
+                   last_read_at TEXT NOT NULL,
+                   PRIMARY KEY (thread_kind, thread_key, owner)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2105,5 +2129,143 @@ def list_availability(group_event_id: str) -> list[sqlite3.Row]:
             "SELECT * FROM occurrence_availability WHERE group_event_id = ? ORDER BY occ_date, owner",
             (group_event_id,),
         ).fetchall()
+    finally:
+        conn.close()
+
+
+# --- Thread-keyed chat (groups + direct, request-independent) ---------------
+def direct_thread_key(a: str, b: str) -> str:
+    """One canonical key per pair of people, regardless of who writes first."""
+    pa, pb = _friend_pair(a, b)
+    return f"{pa}|{pb}"
+
+
+def add_chat_message(thread_kind: str, thread_key: str, sender_owner: str, body: str) -> sqlite3.Row:
+    """Append a message to a thread; return the stored row."""
+    conn = _connect()
+    try:
+        mid = uuid4().hex
+        created = datetime.now(timezone.utc).isoformat()
+        conn.execute(
+            """INSERT INTO chat_messages (id, thread_kind, thread_key, sender_owner, body, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (mid, thread_kind, thread_key, sender_owner, body, created),
+        )
+        conn.commit()
+        return conn.execute("SELECT * FROM chat_messages WHERE id = ?", (mid,)).fetchone()
+    finally:
+        conn.close()
+
+
+def list_chat_messages(thread_kind: str, thread_key: str) -> list[sqlite3.Row]:
+    """All messages in one thread, oldest first."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM chat_messages WHERE thread_kind = ? AND thread_key = ? ORDER BY created_at",
+            (thread_kind, thread_key),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def mark_chat_read(thread_kind: str, thread_key: str, owner: str) -> None:
+    """Record that `owner` has read this thread up to now."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT INTO chat_reads (thread_kind, thread_key, owner, last_read_at) VALUES (?,?,?,?)
+               ON CONFLICT(thread_kind, thread_key, owner) DO UPDATE SET last_read_at=excluded.last_read_at""",
+            (thread_kind, thread_key, owner, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def chat_unread_count(thread_kind: str, thread_key: str, owner: str) -> int:
+    """Messages in this thread `owner` hasn't read (sent by anyone else)."""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            "SELECT last_read_at FROM chat_reads WHERE thread_kind=? AND thread_key=? AND owner=?",
+            (thread_kind, thread_key, owner),
+        ).fetchone()
+        last_read = row["last_read_at"] if row else ""
+        return conn.execute(
+            """SELECT COUNT(*) AS n FROM chat_messages
+               WHERE thread_kind=? AND thread_key=? AND sender_owner!=? AND created_at > ?""",
+            (thread_kind, thread_key, owner, last_read),
+        ).fetchone()["n"]
+    finally:
+        conn.close()
+
+
+def list_chat_threads(owner: str) -> list[dict]:
+    """Every thread `owner` can see that has at least one message — their
+    direct conversations plus every group they belong to — each with its
+    last message, newest-first. Group threads the owner has never opened
+    still appear (a new group message should surface in the inbox)."""
+    conn = _connect()
+    threads: list[dict] = []
+    try:
+        # Direct: any thread whose key contains this owner on either side.
+        rows = conn.execute(
+            """SELECT thread_key, MAX(created_at) AS last_at FROM chat_messages
+               WHERE thread_kind = 'direct' AND (thread_key LIKE ? OR thread_key LIKE ?)
+               GROUP BY thread_key""",
+            (f"{owner}|%", f"%|{owner}"),
+        ).fetchall()
+        for r in rows:
+            a, b = r["thread_key"].split("|", 1)
+            counterpart = b if a == owner else a
+            threads.append({"kind": "direct", "key": r["thread_key"],
+                            "counterpart_owner": counterpart, "last_at": r["last_at"]})
+        # Group: every group the owner belongs to that has messages.
+        rows = conn.execute(
+            """SELECT m.thread_key, MAX(m.created_at) AS last_at
+               FROM chat_messages m
+               JOIN group_members gm ON gm.group_id = m.thread_key AND gm.owner = ?
+               WHERE m.thread_kind = 'group'
+               GROUP BY m.thread_key""",
+            (owner,),
+        ).fetchall()
+        for r in rows:
+            threads.append({"kind": "group", "key": r["thread_key"],
+                            "counterpart_owner": None, "last_at": r["last_at"]})
+    finally:
+        conn.close()
+    threads.sort(key=lambda t: t["last_at"], reverse=True)
+    return threads
+
+
+def share_group(a: str, b: str) -> bool:
+    """Are these two people members of at least one common group?"""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            """SELECT 1 FROM group_members ga
+               JOIN group_members gb ON gb.group_id = ga.group_id AND gb.owner = ?
+               WHERE ga.owner = ? LIMIT 1""",
+            (b, a),
+        ).fetchone()
+        return row is not None
+    finally:
+        conn.close()
+
+
+def share_group_event(a: str, b: str) -> bool:
+    """Are these two people joined participants of at least one common event?"""
+    conn = _connect()
+    try:
+        row = conn.execute(
+            """SELECT 1 FROM event_participants pa
+               JOIN event_participants pb
+                 ON pb.group_event_id = pa.group_event_id
+                AND pb.owner = ? AND pb.status = 'joined'
+               WHERE pa.owner = ? AND pa.status = 'joined' LIMIT 1""",
+            (b, a),
+        ).fetchone()
+        return row is not None
     finally:
         conn.close()

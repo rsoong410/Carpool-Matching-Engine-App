@@ -722,35 +722,24 @@ def test_availability_answers_ship_with_the_event_payload():
 
 
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():
-    """A hard DELETE of the `users` row would orphan `get_username` lookups for
-    any chat thread the chat-persistence cleanup deliberately kept around,
-    silently turning the other party's name into "Someone" forever. Account
-    deletion must soft-delete (blank profile fields, block login) instead, so
-    the username keeps resolving for the surviving party's chat history."""
-    drv = client.post("/signup", json={"username": f"gone-d-{os.getpid()}", "password": "secret"}).json()
-    rdr = client.post("/signup", json={"username": f"gone-r-{os.getpid()}", "password": "secret"}).json()
-    drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [], "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-    }).json()
-    rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
-    }).json()
-    client.post("/requests", json={
-        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
-    })
-    req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
-    client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
-    client.post(f"/requests/{req_id}/messages", json={"owner": rdr["token"], "body": "See you soon!"})
-    client.post(f"/requests/{req_id}/cancel", json={"owner": rdr["token"], "message": "Can't make it"})
+    """A hard DELETE of the `users` row would orphan `get_username` lookups
+    for the surviving party's chat threads, silently turning the other
+    party's name into "Someone" forever. Account deletion must soft-delete
+    (blank profile fields, block login) instead, so the username keeps
+    resolving for the surviving party's chat history."""
+    a = client.post("/signup", json={"username": f"gone-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"gone-b-{os.getpid()}", "password": "secret"}).json()
+    # Befriend so they may chat, then exchange a message.
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    client.post("/friends/redeem", json={"owner": b["token"], "code": code})
+    client.post(f"/chats/{a['token']}/messages", json={"owner": b["token"], "body": "See you soon!"})
 
-    # The driver deletes their account entirely (events + the account itself).
-    assert client.delete("/account", params={"owner": drv["token"]}).json()["deleted"] is True
+    # a deletes their account entirely.
+    assert client.delete("/account", params={"owner": a["token"]}).json()["deleted"] is True
 
-    chats = client.get("/chats", params={"owner": rdr["token"]}).json()["chats"]
-    mine = next(c for c in chats if c["counterpart_owner"] == drv["token"])
-    assert mine["counterpart_username"] == drv["username"]
-
-    client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
+    chats = client.get("/chats", params={"owner": b["token"]}).json()["chats"]
+    mine = next(c for c in chats if c["counterpart_owner"] == a["token"])
+    assert mine["counterpart_username"] == a["username"]
 
 
 def test_signup_rejects_too_short():
@@ -1122,57 +1111,83 @@ def test_chat_thread_between_rider_and_driver():
     client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
 
 
-def test_chat_inbox_unread_and_note_seeds_thread():
-    """The request note opens the thread; the recipient sees an unread badge and an
-    inbox entry until they open it; chat_targets surface on the event."""
-    drv = client.post("/signup", json={"username": f"ind-{os.getpid()}", "password": "secret"}).json()
-    rdr = client.post("/signup", json={"username": f"inr-{os.getpid()}", "password": "secret"}).json()
-    drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [], "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-    }).json()
-    rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
-    }).json()
-    # Send a request WITH a note -> seeds the chat thread.
-    client.post("/requests", json={
-        "owner": rdr["token"], "rider_event_id": rider_event["id"],
-        "driver_event_id": drv_event["id"], "message": "Hi! Room for one?",
-    })
-    req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
+def test_direct_chat_between_friends_with_unread_and_inbox():
+    """Friends message each other directly (no ride request involved); the
+    recipient sees an unread badge and an inbox entry until they open it."""
+    a = client.post("/signup", json={"username": f"dm-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"dm-b-{os.getpid()}", "password": "secret"}).json()
+    code = client.post("/friends/invite", params={"owner": a["token"]}).json()["code"]
+    client.post("/friends/redeem", json={"owner": b["token"], "code": code})
 
-    # The driver has 2 unread (the auto system message + the note) and an
-    # inbox entry; the note is the LAST message (the system one opens it).
-    chats = client.get("/chats", params={"owner": drv["token"]}).json()
+    client.post(f"/chats/{a['token']}/messages", json={"owner": b["token"], "body": "Hi!"})
+    client.post(f"/chats/{a['token']}/messages", json={"owner": b["token"], "body": "Free tomorrow?"})
+
+    chats = client.get("/chats", params={"owner": a["token"]}).json()
     assert chats["total_unread"] == 2
-    assert chats["chats"][0]["last_body"] == "Hi! Room for one?"
-    assert chats["chats"][0]["unread"] == 2
-    assert chats["chats"][0]["counterpart_owner"] == rdr["token"]
+    assert chats["chats"][0]["kind"] == "direct"
+    assert chats["chats"][0]["counterpart_owner"] == b["token"]
+    assert chats["chats"][0]["last_body"] == "Free tomorrow?"
 
-    # The driver's event lists the rider as a chat target with the unread count,
-    # tagged 'pending' since the driver hasn't decided yet.
-    dev = next(e for e in client.get("/events", params={"owner": drv["token"]}).json()["events"]
-               if e["id"] == drv_event["id"])
-    target = next(t for t in dev["chat_targets"] if t["username"] == rdr["username"])
-    assert target["unread"] == 2
-    assert target["status"] == "pending"
+    # Opening the thread reads it in order and clears the badge.
+    thread = client.get(f"/chats/{b['token']}/messages", params={"owner": a["token"]}).json()["messages"]
+    assert [m["body"] for m in thread] == ["Hi!", "Free tomorrow?"]
+    assert all(m["mine"] is False for m in thread)
+    assert client.get("/chats", params={"owner": a["token"]}).json()["total_unread"] == 0
+    # The sender never had an unread for their own messages.
+    assert client.get("/chats", params={"owner": b["token"]}).json()["total_unread"] == 0
 
-    # Opening the thread clears the badge.
-    thread = client.get(f"/requests/{req_id}/messages", params={"owner": drv["token"]}).json()["messages"]
-    assert thread[-1]["body"] == "Hi! Room for one?"
-    assert client.get("/chats", params={"owner": drv["token"]}).json()["total_unread"] == 0
 
-    # The sender (rider) has no unread for their own note.
-    assert client.get("/chats", params={"owner": rdr["token"]}).json()["total_unread"] == 0
+def test_direct_chat_requires_a_real_connection():
+    """Total strangers can't cold-message each other; sharing a group event
+    is connection enough (so carpool-mates can coordinate without
+    friending first)."""
+    a = client.post("/signup", json={"username": f"str-a-{os.getpid()}", "password": "secret"}).json()
+    b = client.post("/signup", json={"username": f"str-b-{os.getpid()}", "password": "secret"}).json()
+    assert client.post(f"/chats/{a['token']}/messages",
+                       json={"owner": b["token"], "body": "hi"}).status_code == 403
+    assert client.get(f"/chats/{a['token']}/messages",
+                      params={"owner": b["token"]}).status_code == 403
 
-    # Once accepted, the same chat target's status flips to 'accepted'.
-    client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
-    dev = next(e for e in client.get("/events", params={"owner": drv["token"]}).json()["events"]
-               if e["id"] == drv_event["id"])
-    target = next(t for t in dev["chat_targets"] if t["username"] == rdr["username"])
-    assert target["status"] == "accepted"
+    # Joining the same group event connects them.
+    ge = client.post("/group-events", json=_group_event_body(a["token"])).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275),
+    })
+    assert client.post(f"/chats/{a['token']}/messages",
+                       json={"owner": b["token"], "body": "hi"}).status_code == 200
 
-    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
-    client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]})
+
+def test_group_chat_room_is_members_only():
+    """Every group has one shared room: members read/write it (with sender
+    names, since many people talk), outsiders get 403, and new activity
+    shows up in members' inboxes as a group entry."""
+    owner = client.post("/signup", json={"username": f"gc-o-{os.getpid()}", "password": "secret"}).json()
+    member = client.post("/signup", json={"username": f"gc-m-{os.getpid()}", "password": "secret"}).json()
+    outsider = client.post("/signup", json={"username": f"gc-x-{os.getpid()}", "password": "secret"}).json()
+    group = client.post("/groups", json={"owner": owner["token"], "name": "Chat room test"}).json()
+    client.post("/groups/redeem", json={"owner": member["token"], "code": group["invite_code"]})
+
+    client.post(f"/groups/{group['id']}/messages", json={"owner": member["token"], "body": "Anyone driving Friday?"})
+
+    # The owner's inbox shows the group room with 1 unread.
+    chats = client.get("/chats", params={"owner": owner["token"]}).json()
+    room = next(c for c in chats["chats"] if c["kind"] == "group")
+    assert room["group_id"] == group["id"]
+    assert room["group_name"] == "Chat room test"
+    assert room["unread"] == 1
+
+    # Reading it shows the sender's name and clears the badge.
+    msgs = client.get(f"/groups/{group['id']}/messages", params={"owner": owner["token"]}).json()["messages"]
+    assert msgs[-1]["body"] == "Anyone driving Friday?"
+    assert msgs[-1]["sender_username"] == member["username"]
+    assert client.get("/chats", params={"owner": owner["token"]}).json()["total_unread"] == 0
+
+    # Outsiders can't read or write.
+    assert client.get(f"/groups/{group['id']}/messages",
+                      params={"owner": outsider["token"]}).status_code == 403
+    assert client.post(f"/groups/{group['id']}/messages",
+                       json={"owner": outsider["token"], "body": "hi"}).status_code == 403
 
 
 def test_rider_can_cancel_with_a_note():
@@ -1311,140 +1326,6 @@ def test_decider_cannot_cancel_a_still_pending_request():
 
     for o, e in [(drv, drv_event), (rdr, rider_event)]:
         client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
-
-
-def test_chat_persists_after_event_deletion():
-    """Deleting an event with chat history on it doesn't erase the conversation
-    — it keeps showing up in /chats for both parties (the linked request is
-    marked 'cancelled' instead of being deleted)."""
-    drv = client.post("/signup", json={"username": f"cpd-{os.getpid()}", "password": "secret"}).json()
-    rdr = client.post("/signup", json={"username": f"cpr-{os.getpid()}", "password": "secret"}).json()
-    drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [], "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-    }).json()
-    rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
-    }).json()
-    client.post("/requests", json={
-        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
-    })
-    req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
-    client.post(f"/requests/{req_id}/messages", json={"owner": rdr["token"], "body": "On my way!"})
-
-    # The rider deletes their OWN event entirely (not just cancels the ride).
-    assert client.delete(f"/events/{rider_event['id']}", params={"owner": rdr["token"]}).json()["deleted"] is True
-
-    # The conversation still shows up in /chats for BOTH parties, and still reads back.
-    assert any(c["counterpart_owner"] == rdr["token"] for c in client.get("/chats", params={"owner": drv["token"]}).json()["chats"])
-    assert any(c["counterpart_owner"] == drv["token"] for c in client.get("/chats", params={"owner": rdr["token"]}).json()["chats"])
-    thread = client.get(f"/requests/{req_id}/messages", params={"owner": drv["token"]}).json()["messages"]
-    assert thread[-1]["body"] == "On my way!"
-
-    # The driver's own event no longer carries a phantom active ride.
-    drv_now = client.get("/events", params={"owner": drv["token"]}).json()["events"][0]
-    assert drv_now["your_carpool"] is None
-
-    client.delete(f"/events/{drv_event['id']}", params={"owner": drv["token"]})
-
-
-def test_dismissing_a_cancellation_notice_keeps_chat_history():
-    """A driver dismissing a 'cancelled' notice with chat history on it drops it
-    from the cancelled-notices list but keeps it in /chats."""
-    drv = client.post("/signup", json={"username": f"dsd-{os.getpid()}", "password": "secret"}).json()
-    rdr = client.post("/signup", json={"username": f"dsr-{os.getpid()}", "password": "secret"}).json()
-    drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [], "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-    }).json()
-    rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
-    }).json()
-    client.post("/requests", json={
-        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
-    })
-    req_id = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
-    client.post(f"/requests/{req_id}/respond", json={"owner": drv["token"], "decision": "accept"})
-    client.post(f"/requests/{req_id}/messages", json={"owner": rdr["token"], "body": "See you soon!"})
-    client.post(f"/requests/{req_id}/cancel", json={"owner": rdr["token"], "message": "Can't make it"})
-
-    cancelled = client.get(
-        "/requests/incoming", params={"owner": drv["token"], "status": "cancelled"}
-    ).json()["requests"]
-    assert any(r["id"] == req_id for r in cancelled)
-
-    assert client.delete(f"/requests/{req_id}", params={"owner": drv["token"]}).json()["deleted"] is True
-
-    # Gone from the driver's cancelled-notices list...
-    cancelled_after = client.get(
-        "/requests/incoming", params={"owner": drv["token"], "status": "cancelled"}
-    ).json()["requests"]
-    assert all(r["id"] != req_id for r in cancelled_after)
-    # ...but still in the chat inbox, and the thread still reads back,
-    # including the system message announcing the cancellation itself.
-    assert any(c["counterpart_owner"] == rdr["token"] for c in client.get("/chats", params={"owner": drv["token"]}).json()["chats"])
-    thread = client.get(f"/requests/{req_id}/messages", params={"owner": rdr["token"]}).json()["messages"]
-    assert [msg["body"] for msg in thread[-2:]] == ["See you soon!", "❌ Ride cancelled."]
-
-    for o, e in [(drv, drv_event), (rdr, rider_event)]:
-        client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
-
-
-def test_chat_persists_across_separate_requests_with_the_same_person():
-    """Asking the same person again later (a brand new request row) must
-    continue the SAME conversation, not start a second empty-looking one —
-    chat is keyed by the two accounts, not by any single ride request."""
-    drv = client.post("/signup", json={"username": f"persist-d-{os.getpid()}", "password": "secret"}).json()
-    rdr = client.post("/signup", json={"username": f"persist-r-{os.getpid()}", "password": "secret"}).json()
-    drv_event = client.post("/events", json={
-        "owner": drv["token"], "days": [], "trip": _me("driver", 37.7560, -122.4290, PARK, seats=3),
-    }).json()
-    rider_event = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
-    }).json()
-
-    # First request: ask, decline, dismiss the note so only the system
-    # message remains, then send a chat message on top of it.
-    client.post("/requests", json={
-        "owner": rdr["token"], "rider_event_id": rider_event["id"], "driver_event_id": drv_event["id"],
-    })
-    req1 = client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"][0]["id"]
-    client.post(f"/requests/{req1}/messages", json={"owner": drv["token"], "body": "What time works?"})
-    client.post(f"/requests/{req1}/respond", json={"owner": drv["token"], "decision": "decline"})
-
-    # Second, completely separate request between the SAME two accounts.
-    rider_event2 = client.post("/events", json={
-        "owner": rdr["token"], "days": [], "trip": _me("rider", 37.7585, -122.4280, PARK),
-    }).json()
-    client.post("/requests", json={
-        "owner": rdr["token"], "rider_event_id": rider_event2["id"], "driver_event_id": drv_event["id"],
-    })
-    req2 = [r for r in client.get("/requests/incoming", params={"owner": drv["token"]}).json()["requests"]
-            if r["id"] != req1][0]["id"]
-
-    # Exactly ONE chat-inbox entry for this counterpart, not two.
-    chats = client.get("/chats", params={"owner": drv["token"]}).json()["chats"]
-    matches = [c for c in chats if c["counterpart_owner"] == rdr["token"]]
-    assert len(matches) == 1
-
-    # The combined thread (keyed by counterpart, not request) carries
-    # messages from BOTH requests, oldest first.
-    thread = client.get(f"/chats/{rdr['token']}/messages", params={"owner": drv["token"]}).json()["messages"]
-    bodies = [m["body"] for m in thread]
-    assert "What time works?" in bodies
-    assert any("requested a ride" in b for b in bodies)
-    req_ids = {m["request_id"] for m in thread}
-    assert req1 in req_ids and req2 in req_ids
-
-    # Replying via the counterpart-keyed endpoint attaches to the MOST
-    # RECENT request (req2), and immediately shows up in the combined read.
-    client.post(f"/chats/{rdr['token']}/messages", json={"owner": drv["token"], "body": "Let's do this one"})
-    thread2 = client.get(f"/chats/{drv['token']}/messages", params={"owner": rdr["token"]}).json()["messages"]
-    last = thread2[-1]
-    assert last["body"] == "Let's do this one"
-    assert last["request_id"] == req2
-
-    for o, e in [(drv, drv_event), (rdr, rider_event)]:
-        client.delete(f"/events/{e['id']}", params={"owner": o["token"]})
-    client.delete(f"/events/{rider_event2['id']}", params={"owner": rdr["token"]})
 
 
 def test_private_rider_not_offered_an_occupied_car():

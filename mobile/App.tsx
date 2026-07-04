@@ -51,7 +51,6 @@ import {
   getMultiPreview,
   getProfile,
   getPreviewRoute,
-  getRequestDetail,
   incomingRequests,
   inviteFriend,
   leaveGroupEvent,
@@ -102,6 +101,7 @@ import {
 import {
   Carpool,
   ChatSummary,
+  ChatThread,
   ContactOut,
   DoneConfirmation,
   EditNotice,
@@ -1191,7 +1191,9 @@ function HeadingOutNudge({
     if (targets.length === 0) return;
     setState('sending');
     try {
-      await Promise.all(targets.map((r) => sendChatMessage(owner, r.counterpart_owner, "🚗 I'm heading out now!")));
+      await Promise.all(targets.map((r) =>
+        sendChatMessage(owner, { kind: 'direct', counterpartOwner: r.counterpart_owner }, "🚗 I'm heading out now!"),
+      ));
       setState('sent');
     } catch {
       setState('error');
@@ -2426,7 +2428,7 @@ export default function App() {
 
   // Open chat thread — a persistent conversation keyed by the OTHER ACCOUNT,
   // not by any single ride request.
-  const [chat, setChat] = useState<{ counterpartOwner: string; title: string } | null>(null);
+  const [chat, setChat] = useState<{ thread: ChatThread; title: string } | null>(null);
   // Chat inbox (header icon) + its unread total for the badge.
   const [chats, setChats] = useState<ChatSummary[]>([]);
   const [totalUnread, setTotalUnread] = useState(0);
@@ -3330,21 +3332,12 @@ export default function App() {
 
   function openChat(counterpartOwner: string, title: string) {
     setDetail(null);
-    setChat({ counterpartOwner, title });
+    setChat({ thread: { kind: 'direct', counterpartOwner }, title });
   }
 
-  // Jump from a chat message to the SPECIFIC request it was about (a
-  // conversation can span several separate ride requests over time, so this
-  // is fetched fresh rather than assumed to be "my current event").
-  async function viewRequestFromChat(requestId: string) {
-    if (!ownerId) return;
-    try {
-      const request = await getRequestDetail(ownerId, requestId);
-      setChat(null);
-      setDetail({ kind: 'request', request });
-    } catch (e) {
-      Alert.alert('Couldn’t open that request', e instanceof Error ? e.message : String(e));
-    }
+  function openThread(thread: ChatThread, title: string) {
+    setDetail(null);
+    setChat({ thread, title });
   }
 
   // Quick-cancel one of several pending asks (no note), e.g. the rider changed
@@ -3504,6 +3497,7 @@ export default function App() {
           groupEventsLoading={groupEventsLoading}
           onGroupEventChanged={upsertGroupEvent}
           onLeaveGroupEvent={doLeaveGroupEvent}
+          onOpenChat={openThread}
         />
       ) : (
       <>
@@ -3885,9 +3879,8 @@ export default function App() {
       {ownerId && (
         <ChatModal
           owner={ownerId}
-          counterpartOwner={chat?.counterpartOwner ?? null}
+          thread={chat?.thread ?? null}
           title={chat?.title ?? ''}
-          onViewRequest={viewRequestFromChat}
           onClose={() => { setChat(null); if (ownerId) refresh(ownerId); }}
         />
       )}
@@ -3895,7 +3888,7 @@ export default function App() {
       <ChatListModal
         visible={chatListOpen}
         chats={chats}
-        onOpen={(counterpartOwner, title) => { setChatListOpen(false); openChat(counterpartOwner, title); }}
+        onOpen={(thread, title) => { setChatListOpen(false); openThread(thread, title); }}
         onClose={() => setChatListOpen(false)}
       />
 
