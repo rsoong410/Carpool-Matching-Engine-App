@@ -14,28 +14,18 @@
 import { Platform } from 'react-native';
 
 import {
-  CandidateDriver,
   ChatSummary,
   ChatThread,
-  DoneConfirmation,
-  EditNotice,
   EventInvite,
-  EventOut,
   Friend,
   Group,
   GroupEvent,
-  InvitePreview,
-  InviteRoutePreview,
   Location,
   Message,
-  MultiPreview,
   ParticipantIn,
   ProposedLeg,
   ProposeResult,
   Profile,
-  RedeemInviteResult,
-  RequestOut,
-  RequestStatus,
   SoloRoute,
   Trip,
 } from './types';
@@ -347,200 +337,6 @@ export async function clearAvailability(owner: string, groupEventId: string, occ
   return (await res.json()) as ProposeResult;
 }
 
-// --- persistent events -----------------------------------------------------
-/** All my saved events (each with its current match). */
-export async function listEvents(owner: string): Promise<EventOut[]> {
-  const res = await fetch(`${BASE_URL}/events?owner=${encodeURIComponent(owner)}`);
-  if (!res.ok) throw new Error(`Loading events failed (${res.status})`);
-  const body = (await res.json()) as { events: EventOut[] };
-  return body.events;
-}
-
-/** Save a new event and get it back with its match. */
-export async function createEvent(
-  owner: string,
-  trip: Trip,
-  days: number[],
-): Promise<EventOut> {
-  const res = await fetch(`${BASE_URL}/events`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, days, trip }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Saving event failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as EventOut;
-}
-
-/** Edit one of my existing events in place (same id, same invite code). */
-export async function updateEvent(
-  owner: string,
-  eventId: string,
-  trip: Trip,
-  days: number[],
-): Promise<EventOut> {
-  const res = await fetch(`${BASE_URL}/events/${eventId}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, days, trip }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Saving changes failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as EventOut;
-}
-
-/** Look up what a driver's code is FOR, without redeeming it — used to
- * prefill destination/time/recurrence on a new rider event so it actually
- * matches the driver's trip. */
-export async function previewInvite(code: string, owner: string): Promise<InvitePreview> {
-  const res = await fetch(
-    `${BASE_URL}/invite/preview?code=${encodeURIComponent(code)}&owner=${encodeURIComponent(owner)}`
-  );
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Looking up that code failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as InvitePreview;
-}
-
-/** The REAL combined route/itinerary a redeemer would get by joining a
- * code's driver, computed from their chosen home — before any rider event
- * exists yet, so the Confirm screen can show a real route instead of a
- * generic solo commute. */
-export async function previewInviteRoute(
-  code: string,
-  owner: string,
-  home: { lat: number; lng: number; label?: string },
-  seats: number,
-  shareOk: boolean,
-): Promise<InviteRoutePreview> {
-  const params = new URLSearchParams({
-    code, owner, home_lat: String(home.lat), home_lng: String(home.lng),
-    seats: String(seats), share_ok: String(shareOk),
-  });
-  if (home.label) params.set('home_label', home.label);
-  const res = await fetch(`${BASE_URL}/invite/route-preview?${params.toString()}`);
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Loading that route failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as InviteRoutePreview;
-}
-
-/** Join a driver's event via their invite code, using one of my own RIDER
- * events as my side of the link. Auto-accepts — the driver already agreed to
- * this specific person by sharing the code. */
-export async function redeemInvite(
-  owner: string,
-  code: string,
-  myEventId: string,
-): Promise<RedeemInviteResult> {
-  const res = await fetch(`${BASE_URL}/invite/redeem`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, code, my_event_id: myEventId }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Redeeming that code failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as RedeemInviteResult;
-}
-
-/** Delete one of my events. */
-export async function deleteEvent(owner: string, id: string): Promise<void> {
-  const res = await fetch(`${BASE_URL}/events/${id}?owner=${encodeURIComponent(owner)}`, {
-    method: 'DELETE',
-  });
-  if (!res.ok) throw new Error(`Deleting event failed (${res.status})`);
-}
-
-/** "Mark ride as done" — a per-owner, local action only (no shared carpool
- * object; the other party's own event is completely unaffected). Moves this
- * event into your own History early, same as it would once its window
- * naturally passes. */
-export async function markEventCompleted(owner: string, id: string): Promise<void> {
-  const res = await fetch(`${BASE_URL}/events/${id}/complete`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner }),
-  });
-  if (!res.ok) throw new Error(`Marking ride done failed (${res.status})`);
-}
-
-/** "They marked it done — you too?" prompts waiting on me, one per linked
- * ride (see DoneConfirmation's docstring). */
-export async function getDoneConfirmations(owner: string): Promise<DoneConfirmation[]> {
-  const res = await fetch(`${BASE_URL}/requests/done-confirmations?owner=${encodeURIComponent(owner)}`);
-  if (!res.ok) throw new Error(`Loading done-confirmations failed (${res.status})`);
-  return (await res.json()) as DoneConfirmation[];
-}
-
-/** Dismiss a "ride done?" prompt without marking your own side done. */
-export async function dismissDoneNotice(owner: string, requestId: string): Promise<void> {
-  const res = await fetch(`${BASE_URL}/requests/${requestId}/dismiss-done-notice`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner }),
-  });
-  if (!res.ok) throw new Error(`Dismissing notice failed (${res.status})`);
-}
-
-/** "This ride's details changed" prompts waiting on me, one per linked ride
- * (see EditNotice's docstring). */
-export async function getEditNotices(owner: string): Promise<EditNotice[]> {
-  const res = await fetch(`${BASE_URL}/requests/edit-notices?owner=${encodeURIComponent(owner)}`);
-  if (!res.ok) throw new Error(`Loading edit notices failed (${res.status})`);
-  return (await res.json()) as EditNotice[];
-}
-
-/** Dismiss a "this ride changed" notice. */
-export async function dismissEditNotice(owner: string, requestId: string): Promise<void> {
-  const res = await fetch(`${BASE_URL}/requests/${requestId}/dismiss-edit-notice`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner }),
-  });
-  if (!res.ok) throw new Error(`Dismissing notice failed (${res.status})`);
-}
-
-// --- ride requests (accept / decline) --------------------------------------
-/** Ride requests addressed to my driver events (default: still pending). */
-export async function incomingRequests(
-  owner: string,
-  status: RequestStatus = 'pending',
-): Promise<RequestOut[]> {
-  const res = await fetch(
-    `${BASE_URL}/requests/incoming?owner=${encodeURIComponent(owner)}&status=${status}`,
-  );
-  if (!res.ok) throw new Error(`Loading requests failed (${res.status})`);
-  const body = (await res.json()) as { requests: RequestOut[] };
-  return body.requests;
-}
-
-/** The would-be carpool for ONE chosen pair, WITH real road geometry for the map.
- * (Candidate lists omit geometry; the confirm step fetches it for just the pick.) */
-export async function getPreviewRoute(
-  owner: string,
-  riderEventId: string,
-  driverEventId: string,
-): Promise<CandidateDriver> {
-  const res = await fetch(
-    `${BASE_URL}/preview-route?owner=${encodeURIComponent(owner)}` +
-      `&rider_event_id=${encodeURIComponent(riderEventId)}` +
-      `&driver_event_id=${encodeURIComponent(driverEventId)}`,
-  );
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Loading route failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as CandidateDriver;
-}
-
 /** Real route + drive time between two raw coordinates — no saved event
  * needed on either end. Used by the new-event form's Confirm/Review screen
  * to show the actual route before the event has been submitted at all. */
@@ -554,98 +350,6 @@ export async function getRouteBetween(
   );
   if (!res.ok) throw new Error(`Loading route failed (${res.status})`);
   return (await res.json()) as SoloRoute;
-}
-
-/** Preview the combined route for several of a driver's pending/accepted riders,
- * picked up in the given order — lets a driver compare orders before deciding
- * who to take. Needs at least two rider event ids. */
-export async function getMultiPreview(
-  owner: string,
-  driverEventId: string,
-  riderEventIdsInOrder: string[],
-): Promise<MultiPreview> {
-  const res = await fetch(
-    `${BASE_URL}/events/${driverEventId}/multi-preview?owner=${encodeURIComponent(owner)}` +
-      `&rider_event_ids=${encodeURIComponent(riderEventIdsInOrder.join(','))}`,
-  );
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Loading combined route failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as MultiPreview;
-}
-
-/** Commit a new pickup order for a driver's CONFIRMED carpool (unlike
- * getMultiPreview, this persists). Must list exactly the currently-accepted
- * riders; refused (without changing anything) if the order isn't feasible. */
-export async function reorderPickups(
-  owner: string,
-  driverEventId: string,
-  riderEventIdsInOrder: string[],
-): Promise<MultiPreview> {
-  const res = await fetch(`${BASE_URL}/events/${driverEventId}/reorder`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, rider_event_ids: riderEventIdsInOrder }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Saving the new order failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as MultiPreview;
-}
-
-/** A driver reports their current position while en route (confirmed riders
- * see it as a live pin — see EventOut.driver_location). */
-export async function postLocation(
-  owner: string,
-  driverEventId: string,
-  lat: number,
-  lng: number,
-): Promise<void> {
-  const res = await fetch(`${BASE_URL}/events/${driverEventId}/location`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, lat, lng }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Sharing location failed (${res.status}): ${detail}`);
-  }
-}
-
-/** Accept or decline a ride request I received as a driver. */
-export async function respondRequest(
-  owner: string,
-  requestId: string,
-  decision: 'accept' | 'decline',
-): Promise<void> {
-  const res = await fetch(`${BASE_URL}/requests/${requestId}/respond`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, decision }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Responding to request failed (${res.status}): ${detail}`);
-  }
-}
-
-/** Rider cancels their own (pending or accepted) request, with an optional note. */
-export async function cancelRequest(
-  owner: string,
-  requestId: string,
-  message?: string,
-): Promise<void> {
-  const res = await fetch(`${BASE_URL}/requests/${requestId}/cancel`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, message: message || null }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Cancelling failed (${res.status}): ${detail}`);
-  }
 }
 
 // --- chat (direct person-to-person threads + group rooms) -------------------
@@ -690,35 +394,4 @@ export async function sendChatMessage(
     throw new Error(`Sending message failed (${res.status}): ${detail}`);
   }
   return (await res.json()) as Message;
-}
-
-/** One request, from my point of view — used to jump from a chat message
- * straight to the request detail it's about. */
-export async function getRequestDetail(owner: string, requestId: string): Promise<RequestOut> {
-  const res = await fetch(`${BASE_URL}/requests/${requestId}?owner=${encodeURIComponent(owner)}`);
-  if (!res.ok) throw new Error(`Loading that request failed (${res.status})`);
-  return (await res.json()) as RequestOut;
-}
-
-/** Rate the driver on a confirmed request (1-5 stars). Rating again replaces
- * the previous value rather than adding a second rating. */
-export async function rateDriver(owner: string, requestId: string, stars: number): Promise<void> {
-  const res = await fetch(`${BASE_URL}/requests/${requestId}/rate`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, stars }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Rating failed (${res.status}): ${detail}`);
-  }
-}
-
-/** Remove a request row (e.g. a driver dismissing a cancellation notice). */
-export async function dismissRequest(owner: string, requestId: string): Promise<void> {
-  const res = await fetch(
-    `${BASE_URL}/requests/${requestId}?owner=${encodeURIComponent(owner)}`,
-    { method: 'DELETE' },
-  );
-  if (!res.ok) throw new Error(`Dismissing failed (${res.status})`);
 }

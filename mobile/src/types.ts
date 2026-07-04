@@ -64,65 +64,11 @@ export interface Carpool {
   route_geometry: [number, number][] | null;
 }
 
-/** Lifecycle of a rider's ride request to a driver. */
-export type RequestStatus = 'pending' | 'accepted' | 'declined' | 'cancelled';
-
-/** A persisted event plus its current match — one of your saved carpools. */
-export interface EventOut {
-  id: string;
-  days: number[];
-  trip: Trip;
-  matched: boolean;
-  your_carpool: Carpool | null;
-  // For rider events that have sent a request: its status + the driver you're
-  // waiting on. Null on driver events (and rider events with no candidate).
-  request_status: RequestStatus | null;
-  request_id: string | null; // the active request, so the rider can cancel it
-  driver_username: string | null;
-  outgoing_requests: OutgoingRequest[]; // rider: every driver they've asked
-  incoming_invites: OutgoingRequest[]; // rider: driver-initiated invites awaiting my decision
-  contacts: ContactOut[]; // contact cards for your car-mates (once confirmed)
-  chat_targets: ChatTarget[]; // people you can message about this event
-  invite_count: number; // rider: pending driver invitations to decide
-  pending_invites: string[]; // driver: riders invited, awaiting their reply
-  pending_invite_requests: PendingInvite[]; // same, with request_id (to cancel one)
-  driver_location: DriverLocation | null; // rider: their confirmed driver's live position
-  my_rating: number | null; // rider: stars they already gave this driver (if any)
-  invite_code: string | null; // every event has one — share to let someone join directly
-  invite_redeemed_by: string[]; // usernames who joined via this event's invite code
-  accepted_request_ids: Record<string, string>; // driver: rider_event_id -> request_id
-  solo_route: SoloRoute | null; // this trip's own route, when there's no confirmed carpool yet
-  pending_request_count: number; // driver: riders who've asked ME, awaiting MY accept/decline
-  completed_early: boolean; // owner manually marked this ride done (see markEventCompleted)
-}
-
 /** The route a trip's own origin->destination would take alone, with real
  * road geometry when available — shown when there's no confirmed carpool. */
 export interface SoloRoute {
   geometry: [number, number][] | null;
   duration_minutes: number | null;
-}
-
-/** A driver-initiated invite still awaiting the rider's reply. */
-export interface PendingInvite {
-  request_id: string;
-  username: string | null;
-}
-
-/** A driver's last-reported live position while en route. */
-export interface DriverLocation {
-  lat: number;
-  lng: number;
-  updated_at: string; // ISO datetime
-}
-
-/** Someone I can chat with about an event, with this thread's unread count. */
-export interface ChatTarget {
-  request_id: string;
-  counterpart_owner: string | null; // chat is keyed by this, not request_id
-  username: string | null;
-  unread: number;
-  status: 'pending' | 'accepted';
 }
 
 /** One conversation in the chat inbox — a DIRECT thread (keyed by the other
@@ -143,39 +89,6 @@ export interface ChatSummary {
 export type ChatThread =
   | { kind: 'direct'; counterpartOwner: string }
   | { kind: 'group'; groupId: string };
-
-/** One driver a rider has asked, and where that ask stands. */
-export interface OutgoingRequest {
-  request_id: string;
-  driver_event_id: string;
-  driver_username: string | null;
-  counterpart_owner: string | null; // the driver's account id — chat is keyed by this
-  status: 'pending' | 'accepted';
-  preview_carpool: Carpool | null; // the route/timeline if this driver accepts
-  // Contact cards (photo/avatar_emoji) for the driver + any other riders
-  // already in preview_carpool.
-  contacts: ContactOut[];
-}
-
-/** One request awaiting MY decision (a rider asking, or a driver inviting). */
-export interface RequestOut {
-  id: string;
-  status: RequestStatus;
-  initiated_by: 'rider' | 'driver';
-  rider_username: string | null;
-  driver_username: string | null;
-  counterpart_username: string | null; // the other party, relative to me
-  counterpart_owner: string | null; // the other party's account id — chat is keyed by this
-  cancelled_by_username: string | null; // who backed out, when status='cancelled'
-  rider_event_id: string;
-  driver_event_id: string;
-  trip: Trip; // the counterpart's trip
-  message: string | null; // optional note from whoever acted
-  contact: ContactOut | null; // the counterpart's contact card
-  // Decision support: what accepting would do.
-  added_minutes: number | null;
-  preview_carpool: Carpool | null; // the timeline if accepted
-}
 
 /** One chat message (from the reader's point of view). */
 export interface Message {
@@ -238,85 +151,6 @@ export interface Profile {
   // Preference: does redeeming YOUR invite code (as a driver) auto-accept
   // the resulting request? Defaults true (the original hardcoded behavior).
   auto_accept_invites: boolean;
-}
-
-/** A driver a rider could ask, with the cost of riding along. */
-export interface CandidateDriver {
-  driver_event_id: string;
-  driver_username: string | null;
-  added_minutes: number | null;
-  preview_carpool: Carpool | null;
-  contact: ContactOut | null;
-  // Contact cards (photo/avatar_emoji) for everyone else in preview_carpool
-  // besides the viewer — e.g. other already-accepted riders in that car.
-  contacts: ContactOut[];
-}
-
-/** The combined route for several of a driver's riders, in a chosen pickup order. */
-export interface MultiPreview {
-  feasible: boolean;
-  carpool: Carpool | null;
-  reason: string | null;
-}
-
-/** Result of redeeming a driver's invite code. Redeeming auto-accepts — the
- * driver already agreed to this specific person by sharing the code. */
-export interface RedeemInviteResult {
-  request_id: string;
-  driver_event_id: string;
-  rider_event_id: string;
-  accepted: boolean;
-}
-
-/** What an invite code is FOR, looked up WITHOUT redeeming it — lets the
- * redeemer's form prefill destination/time/recurrence so the new rider event
- * actually matches the driver's trip. */
-export interface InvitePreview {
-  driver_username: string | null;
-  trip: Trip;
-  days: number[];
-  // The driver's CURRENT car (confirmed riders only — you're not in it yet)
-  // with real route geometry, so you can see the actual itinerary you'd be
-  // joining. Null if the driver has no confirmed riders yet.
-  preview_carpool: Carpool | null;
-  // The driver's own solo route — set whenever preview_carpool isn't (no
-  // confirmed riders yet), so there's still a real route to show.
-  solo_route: SoloRoute | null;
-  // Contact cards (photo/avatar_emoji) for the driver + any already-accepted
-  // riders shown on the preview map — Trip itself carries neither.
-  contacts: ContactOut[];
-  // Free seats left in the driver's car right now (0 = full). The redeem
-  // modal blocks "Continue" when this is 0.
-  seats_available: number;
-}
-
-/** The REAL combined route/itinerary a redeemer would get by joining a
- * code's driver, computed from their chosen home — before the rider event
- * is even created (see GET /invite/route-preview). */
-export interface InviteRoutePreview {
-  feasible: boolean;
-  carpool: Carpool | null;
-  reason: string | null;
-  contacts: ContactOut[];
-}
-
-/** "They marked their ride done — is it done for you too?" One entry per
- * linked ride (never aggregated) — see POST /events/{id}/complete's
- * docstring for why a single confirmation must never cascade to anyone
- * else in a shared car. */
-export interface DoneConfirmation {
-  request_id: string;
-  my_event_id: string; // pass to markEventCompleted to confirm
-  counterpart_username: string | null;
-}
-
-/** "This ride's details changed" — the counterpart edited their linked
- * event (new time, fewer seats, different destination, ...). One entry per
- * linked ride, same never-a-cascade shape as DoneConfirmation. */
-export interface EditNotice {
-  request_id: string;
-  my_event_id: string;
-  counterpart_username: string | null;
 }
 
 /** Someone you're friends with — a bidirectional relationship, invited via
