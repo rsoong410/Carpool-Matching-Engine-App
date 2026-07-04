@@ -406,6 +406,21 @@ def init_db() -> None:
                    PRIMARY KEY (group_event_id, owner, occ_date, leg)
                )"""
         )
+        # Per-DATE drive availability: a participant's static `can_drive` says
+        # "we can generally drive"; this overrides it for one occurrence —
+        # 'yes' (can drive that day, even if statically no), 'no' (can't that
+        # day), or 'unsure' (don't count on me — the app asks again the day
+        # before). Attendance itself is occurrence_exceptions' job, not this.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS occurrence_availability (
+                   group_event_id TEXT NOT NULL,
+                   owner          TEXT NOT NULL,
+                   occ_date       TEXT NOT NULL,   -- real ISO date
+                   state          TEXT NOT NULL,   -- 'yes' | 'no' | 'unsure'
+                   created_at     TEXT NOT NULL,
+                   PRIMARY KEY (group_event_id, owner, occ_date)
+               )"""
+        )
         conn.commit()
     finally:
         conn.close()
@@ -2030,6 +2045,65 @@ def exceptions_for_date(group_event_id: str, occ_date: str) -> list[sqlite3.Row]
         return conn.execute(
             "SELECT * FROM occurrence_exceptions WHERE group_event_id = ? AND occ_date = ?",
             (group_event_id, occ_date),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+# --- Occurrence availability (per-date "can you drive?") --------------------
+def set_occurrence_availability(group_event_id: str, owner: str, occ_date: str, state: str) -> None:
+    """Record (or change) one family's drive availability for one date.
+    Re-answering replaces the previous answer — the latest word wins."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT INTO occurrence_availability
+               (group_event_id, owner, occ_date, state, created_at) VALUES (?,?,?,?,?)
+               ON CONFLICT (group_event_id, owner, occ_date) DO UPDATE SET
+                   state = excluded.state, created_at = excluded.created_at""",
+            (group_event_id, owner, occ_date, state, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def clear_occurrence_availability(group_event_id: str, owner: str, occ_date: str) -> bool:
+    """Back to the static default for that date. False if nothing was set."""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """DELETE FROM occurrence_availability
+               WHERE group_event_id = ? AND owner = ? AND occ_date = ?""",
+            (group_event_id, owner, occ_date),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def availability_for_date(group_event_id: str, occ_date: str) -> list[sqlite3.Row]:
+    """Every per-date availability answer for this event on this date."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM occurrence_availability WHERE group_event_id = ? AND occ_date = ?",
+            (group_event_id, occ_date),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def list_availability(group_event_id: str) -> list[sqlite3.Row]:
+    """ALL per-date availability answers for this event (every owner, every
+    date) — shipped with the event payload so the client can compute its own
+    'can you drive tomorrow?' prompt with no extra polling."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM occurrence_availability WHERE group_event_id = ? ORDER BY occ_date, owner",
+            (group_event_id,),
         ).fetchall()
     finally:
         conn.close()

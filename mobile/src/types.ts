@@ -382,6 +382,15 @@ export interface Participant {
  * nobody declares "I'm a driver" or "I'm a rider" up front; an algorithm
  * proposes who drives once enough people have joined. `group_id` is
  * optional — an ad-hoc, code-shared group event needs no group at all. */
+/** One family's per-date drive answer: 'yes'/'no' override the static
+ * can_drive for that occurrence; 'unsure' means "ask me again the day
+ * before" (and is treated as a no when the solver runs for that date). */
+export interface AvailabilityEntry {
+  owner: string;
+  occ_date: string; // real ISO date, e.g. '2026-07-07'
+  state: 'yes' | 'no' | 'unsure';
+}
+
 export interface GroupEvent {
   id: string;
   group_id: string | null;
@@ -396,6 +405,7 @@ export interface GroupEvent {
   ret_pickup_latest: string | null;
   invite_code: string;
   participants: Participant[];
+  availability: AvailabilityEntry[]; // every per-date drive answer on this event
 }
 
 /** One person's role in a proposed car — the solver's OUTPUT, never

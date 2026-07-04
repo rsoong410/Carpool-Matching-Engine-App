@@ -305,6 +305,24 @@ export async function unskipOccurrence(owner: string, groupEventId: string, occD
   return (await res.json()) as ProposeResult;
 }
 
+/** Answer "can you drive that day?" for one occurrence — re-solves that
+ * date's assignment on the server, since the answer can change who drives. */
+export const setAvailability = (owner: string, groupEventId: string, occDate: string, state: 'yes' | 'no' | 'unsure') =>
+  postJson<ProposeResult>(`/group-events/${encodeURIComponent(groupEventId)}/availability`, {
+    owner, occ_date: occDate, state,
+  });
+
+/** Back to the static default for that date. */
+export async function clearAvailability(owner: string, groupEventId: string, occDate: string): Promise<ProposeResult> {
+  const res = await fetch(
+    `${BASE_URL}/group-events/${encodeURIComponent(groupEventId)}/availability?owner=${encodeURIComponent(owner)}`
+    + `&occ_date=${encodeURIComponent(occDate)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) throw new Error(`That didn't work (${res.status})`);
+  return (await res.json()) as ProposeResult;
+}
+
 // --- persistent events -----------------------------------------------------
 /** All my saved events (each with its current match). */
 export async function listEvents(owner: string): Promise<EventOut[]> {

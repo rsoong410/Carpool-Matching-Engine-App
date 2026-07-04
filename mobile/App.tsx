@@ -71,6 +71,7 @@ import {
   reorderPickups,
   respondRequest,
   sendChatMessage,
+  setAvailability,
   updateEvent,
 } from './src/api';
 import { CalendarTab } from './src/CalendarTab';
@@ -2760,6 +2761,43 @@ export default function App() {
     setGroupEvents((cur) => cur.filter((g) => g.id !== groupEventId));
   }
 
+  // The day-before "can you drive tomorrow?" prompt — computed entirely
+  // client-side from data already fetched (the event payload carries every
+  // per-date availability answer), no extra polling. Prompt when TOMORROW is
+  // an occurrence of an event I'm joined to and my answer for tomorrow is
+  // 'unsure' or missing — but only if driving is even plausibly mine to give
+  // (static can_drive, or I explicitly said 'unsure' earlier). Answering
+  // writes the row, which removes the prompt on the next recompute.
+  const drivePrompts = useMemo(() => {
+    if (!ownerId) return [] as { ge: GroupEvent; iso: string }[];
+    const t = new Date();
+    t.setDate(t.getDate() + 1);
+    const iso = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}-${String(t.getDate()).padStart(2, '0')}`;
+    const dow = t.getDay(); // 0=Sun..6=Sat — same convention as GroupEvent.days
+    return groupEvents.flatMap((ge) => {
+      const mine = ge.participants.find((p) => p.owner === ownerId && p.status === 'joined');
+      if (!mine) return [];
+      const occursTomorrow = ge.days.length > 0
+        ? ge.days.includes(dow)
+        : ge.out_arrival_earliest.slice(0, 10) === iso;
+      if (!occursTomorrow) return [];
+      const ans = ge.availability.find((a) => a.owner === ownerId && a.occ_date === iso);
+      if (ans && ans.state !== 'unsure') return []; // already answered firmly
+      if (!mine.can_drive && ans?.state !== 'unsure') return [];
+      return [{ ge, iso }];
+    });
+  }, [groupEvents, ownerId]);
+
+  async function answerDrivePrompt(ge: GroupEvent, iso: string, state: 'yes' | 'no') {
+    if (!ownerId) return;
+    try {
+      await setAvailability(ownerId, ge.id, iso, state);
+      await loadGroupEvents(ownerId); // refresh: removes the prompt + carries the new answer
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   // A phone number is the one REQUIRED field — carpool partners need a way to
   // reach you. `null` while we haven't loaded the profile yet (don't block).
   const profileComplete = profile ? !!profile.phone?.trim() : null;
@@ -3605,6 +3643,26 @@ export default function App() {
           </View>
         )}
 
+        {drivePrompts.length > 0 && (
+          <View style={{ marginBottom: 4 }}>
+            {drivePrompts.map(({ ge, iso }) => (
+              <View key={ge.id} style={styles.drivePromptCard}>
+                <Text style={styles.drivePromptText} numberOfLines={2}>
+                  🚗 Can you drive to {ge.title || ge.destination.label || 'your event'} tomorrow?
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                  <Pressable onPress={() => answerDrivePrompt(ge, iso, 'yes')} style={styles.drivePromptYes}>
+                    <Text style={styles.drivePromptYesText}>Yes, I can</Text>
+                  </Pressable>
+                  <Pressable onPress={() => answerDrivePrompt(ge, iso, 'no')} style={styles.drivePromptNo}>
+                    <Text style={styles.drivePromptNoText}>No, not tomorrow</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </View>
+        )}
+
         {initLoading ? (
           <ActivityIndicator style={{ marginTop: 24 }} />
         ) : events.length === 0 ? (
@@ -4231,6 +4289,24 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#c7d2fe',
   },
   editNoticeText: { fontSize: 13, color: '#3730a3', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+
+  // The day-before "can you drive tomorrow?" ask — amber, like the other
+  // needs-your-decision surfaces (pending asks), since it's a question the
+  // rest of the carpool is waiting on, not an error or a celebration.
+  drivePromptCard: {
+    backgroundColor: '#fffbeb', borderRadius: 16, padding: 14, marginBottom: 8,
+    borderWidth: 1, borderColor: '#fcd34d',
+  },
+  drivePromptText: { fontSize: 14, color: '#92400e', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  drivePromptYes: {
+    flex: 1, backgroundColor: '#16a34a', borderRadius: 10, paddingVertical: 8, alignItems: 'center',
+  },
+  drivePromptYesText: { color: '#fff', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  drivePromptNo: {
+    flex: 1, backgroundColor: '#fff', borderWidth: 1, borderColor: '#d1d5db',
+    borderRadius: 10, paddingVertical: 8, alignItems: 'center',
+  },
+  drivePromptNoText: { color: '#334155', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
 
   // Deliberately neutral, not green — this is a plain question ("is it done
   // for you too?"), not good news to celebrate; the one green accent is the

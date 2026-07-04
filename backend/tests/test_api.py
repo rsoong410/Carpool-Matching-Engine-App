@@ -614,6 +614,113 @@ def test_unskip_restores_participant():
     assert c["token"] in restored_owners
 
 
+def test_availability_no_flips_that_dates_driver_only():
+    """The series driver says "can't drive that day" — that date's proposal
+    picks someone else; the series-wide default is untouched."""
+    a = client.post("/signup", json={"username": f"avail-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"avail-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=True, seats=3),
+    })
+    series_before = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    series_drivers_before = {c["driver_owner"] for c in series_before["outbound"]["cars"]}
+
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+    resp = client.post(f"/group-events/{ge['id']}/availability", json={
+        "owner": a["token"], "occ_date": occ_date, "state": "no",
+    }).json()
+    that_date_drivers = {c["driver_owner"] for c in resp["outbound"]["cars"]}
+    assert a["token"] not in that_date_drivers      # a can't drive that day
+    assert b["token"] in that_date_drivers          # b covers it
+    # a still RIDES that day (availability is about driving, not attending).
+    that_date_owners = {m["owner"] for car in resp["outbound"]["cars"] for m in car["members"]}
+    assert a["token"] in that_date_owners
+
+    # The series-wide default proposal is untouched.
+    series_after = client.get(f"/group-events/{ge['id']}/assignments", params={"owner": a["token"]}).json()
+    assert {c["driver_owner"] for c in series_after["outbound"]["cars"]} == series_drivers_before
+
+
+def test_availability_unsure_is_not_a_driver_candidate_but_still_rides():
+    """'Not sure' can't be counted on to drive that day, but they still ride."""
+    a = client.post("/signup", json={"username": f"avun-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"avun-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7562, -122.4291, can_drive=True, seats=3),
+    })
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+    resp = client.post(f"/group-events/{ge['id']}/availability", json={
+        "owner": a["token"], "occ_date": occ_date, "state": "unsure",
+    }).json()
+    drivers = {c["driver_owner"] for c in resp["outbound"]["cars"]}
+    owners = {m["owner"] for car in resp["outbound"]["cars"] for m in car["members"]}
+    assert a["token"] not in drivers
+    assert a["token"] in owners
+
+
+def test_availability_yes_promotes_a_static_non_driver():
+    """A family who statically can't drive says "we CAN that day" — they're a
+    real driver candidate for that date (and the only one here, so they drive)."""
+    a = client.post("/signup", json={"username": f"avyes-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=False, seats=3),
+    )).json()
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+
+    # Statically nobody can drive: that date's solve leaves a unmatched.
+    none_can = client.post(f"/group-events/{ge['id']}/propose", json={
+        "owner": a["token"], "occ_date": occ_date,
+    }).json()
+    assert none_can["outbound"]["cars"] == []
+    assert a["token"] in none_can["outbound"]["unmatched_owners"]
+
+    promoted = client.post(f"/group-events/{ge['id']}/availability", json={
+        "owner": a["token"], "occ_date": occ_date, "state": "yes",
+    }).json()
+    assert {c["driver_owner"] for c in promoted["outbound"]["cars"]} == {a["token"]}
+    assert promoted["outbound"]["unmatched_owners"] == []
+
+
+def test_availability_answers_ship_with_the_event_payload():
+    """The client computes its own day-before prompt from GET /group-events —
+    the per-date answers must ride along with the event."""
+    a = client.post("/signup", json={"username": f"avpl-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    assert ge["availability"] == []
+
+    occ_date = (datetime.now() + timedelta(days=8)).strftime("%Y-%m-%d")
+    client.post(f"/group-events/{ge['id']}/availability", json={
+        "owner": a["token"], "occ_date": occ_date, "state": "unsure",
+    })
+    listed = client.get("/group-events", params={"owner": a["token"]}).json()["group_events"]
+    mine = next(g for g in listed if g["id"] == ge["id"])
+    assert mine["availability"] == [{"owner": a["token"], "occ_date": occ_date, "state": "unsure"}]
+
+    # Re-answering replaces, and clearing removes.
+    client.post(f"/group-events/{ge['id']}/availability", json={
+        "owner": a["token"], "occ_date": occ_date, "state": "yes",
+    })
+    mine = next(g for g in client.get("/group-events", params={"owner": a["token"]}).json()["group_events"]
+                if g["id"] == ge["id"])
+    assert mine["availability"][0]["state"] == "yes"
+    client.delete(f"/group-events/{ge['id']}/availability", params={
+        "owner": a["token"], "occ_date": occ_date,
+    })
+    mine = next(g for g in client.get("/group-events", params={"owner": a["token"]}).json()["group_events"]
+                if g["id"] == ge["id"])
+    assert mine["availability"] == []
+
+
 def test_deleted_account_username_still_shows_in_the_other_partys_chat_history():
     """A hard DELETE of the `users` row would orphan `get_username` lookups for
     any chat thread the chat-persistence cleanup deliberately kept around,

@@ -9,10 +9,10 @@
 import { useEffect, useState } from 'react';
 import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { getGroupEventAssignments, proposeGroupEvent, respondAssignment, skipOccurrence, unskipOccurrence } from './api';
+import { clearAvailability, getGroupEventAssignments, proposeGroupEvent, respondAssignment, setAvailability, skipOccurrence, unskipOccurrence } from './api';
 import { ProposedAssignmentSection } from './ProposedAssignmentView';
 import { hhmm } from './theme';
-import { GroupEvent, Participant, ProposedLeg } from './types';
+import { AvailabilityEntry, GroupEvent, Participant, ProposedLeg } from './types';
 
 function participantLine(p: Participant): string {
   const legs = [p.join_outbound ? 'there' : null, p.join_return ? 'back' : null].filter(Boolean).join(' + ');
@@ -123,6 +123,53 @@ export function GroupEventDetail({
     }
   }
 
+  // Per-date "can you drive?" — overrides the static can_drive for one
+  // occurrence ('unsure' = don't count on me; the app asks again the day
+  // before). Seeded from the server's answers, updated in place as I answer.
+  const [availDate, setAvailDate] = useState('');
+  const [myAvail, setMyAvail] = useState<AvailabilityEntry[]>(
+    event.availability.filter((a) => a.owner === meId),
+  );
+  const [availBusy, setAvailBusy] = useState(false);
+  const [availError, setAvailError] = useState<string | null>(null);
+
+  function parseAvailDate(): string | null {
+    const m = availDate.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+    if (!m) return null;
+    const [, mo, day, yr] = m;
+    return `${yr}-${mo.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  }
+
+  async function answerAvailability(state: 'yes' | 'no' | 'unsure') {
+    const iso = parseAvailDate();
+    if (!iso) { setAvailError('Enter a date like 7/15/2026'); return; }
+    setAvailBusy(true);
+    setAvailError(null);
+    try {
+      await setAvailability(meId, event.id, iso, state);
+      setMyAvail((cur) => [
+        ...cur.filter((a) => a.occ_date !== iso),
+        { owner: meId, occ_date: iso, state },
+      ].sort((x, y) => x.occ_date.localeCompare(y.occ_date)));
+    } catch (e) {
+      setAvailError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAvailBusy(false);
+    }
+  }
+
+  async function undoAvailability(iso: string) {
+    setAvailBusy(true);
+    try {
+      await clearAvailability(meId, event.id, iso);
+      setMyAvail((cur) => cur.filter((a) => a.occ_date !== iso));
+    } catch (e) {
+      setAvailError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAvailBusy(false);
+    }
+  }
+
   async function share() {
     try {
       await Share.share({
@@ -209,6 +256,48 @@ export function GroupEventDetail({
             </View>
           )}
 
+          {mine && event.days.length > 0 && (
+            <View style={{ marginTop: 16 }}>
+              <Text style={styles.sectionLabel}>Can you drive on a specific date?</Text>
+              <Text style={styles.mineLine}>
+                Overrides your usual answer for one occurrence — the assignment for that day is redone.
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                <TextInput
+                  style={styles.dateInput}
+                  placeholder="M/D/YYYY"
+                  value={availDate}
+                  onChangeText={setAvailDate}
+                />
+              </View>
+              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                {(['yes', 'no', 'unsure'] as const).map((s) => (
+                  <Pressable
+                    key={s}
+                    onPress={() => answerAvailability(s)}
+                    disabled={availBusy}
+                    style={[styles.availBtn, availBusy && { opacity: 0.6 }]}
+                  >
+                    <Text style={styles.availBtnText}>
+                      {s === 'yes' ? '✓ Can drive' : s === 'no' ? "✗ Can't drive" : '? Not sure'}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {availError && <Text style={styles.error}>{availError}</Text>}
+              {myAvail.map((a) => (
+                <View key={a.occ_date} style={styles.row}>
+                  <Text style={styles.name}>
+                    {a.occ_date}: {a.state === 'yes' ? 'can drive' : a.state === 'no' ? "can't drive" : 'not sure'}
+                  </Text>
+                  <Pressable onPress={() => undoAvailability(a.occ_date)} disabled={availBusy}>
+                    <Text style={styles.linkText}>Undo</Text>
+                  </Pressable>
+                </View>
+              ))}
+            </View>
+          )}
+
           <Text style={styles.sectionLabel}>
             {event.participants.length} participant{event.participants.length === 1 ? '' : 's'}
           </Text>
@@ -252,6 +341,11 @@ const styles = StyleSheet.create({
   },
   skipBtn: { backgroundColor: '#0f172a', borderRadius: 10, paddingHorizontal: 16, justifyContent: 'center' },
   skipBtnText: { color: '#fff', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  availBtn: {
+    flex: 1, borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10,
+    paddingVertical: 8, alignItems: 'center', backgroundColor: '#f8fafc',
+  },
+  availBtnText: { fontSize: 13, color: '#0f172a', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   error: { color: '#dc2626', fontSize: 13, marginTop: 6 },
   sectionLabel: {
     fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',

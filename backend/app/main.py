@@ -585,6 +585,14 @@ class ParticipantOut(BaseModel):
     status: str  # 'joined' | 'left'
 
 
+class AvailabilityOut(BaseModel):
+    """One family's per-date drive answer — see occurrence_availability."""
+
+    owner: str
+    occ_date: str
+    state: str  # 'yes' | 'no' | 'unsure'
+
+
 class GroupEventOut(BaseModel):
     id: str
     group_id: str | None = None
@@ -599,6 +607,10 @@ class GroupEventOut(BaseModel):
     ret_pickup_latest: datetime | None = None
     invite_code: str
     participants: list[ParticipantOut] = []
+    # Every per-date drive answer on this event — shipped with the payload so
+    # the client can compute its own "can you drive tomorrow?" prompt without
+    # any new polling.
+    availability: list[AvailabilityOut] = []
 
 
 class GroupEventsResponse(BaseModel):
@@ -627,6 +639,10 @@ def _group_event_out(row) -> GroupEventOut:
         ret_pickup_earliest=row["ret_pickup_earliest"], ret_pickup_latest=row["ret_pickup_latest"],
         invite_code=row["invite_code"],
         participants=[_participant_out(p) for p in db.list_participants(row["id"])],
+        availability=[
+            AvailabilityOut(owner=a["owner"], occ_date=a["occ_date"], state=a["state"])
+            for a in db.list_availability(row["id"])
+        ],
     )
 
 
@@ -790,14 +806,32 @@ def _excepted_owners(group_event_id: str, occ_date: str | None, leg: str) -> fro
     )
 
 
+def _availability_map(group_event_id: str, occ_date: str | None) -> dict[str, str]:
+    """owner -> per-date drive answer for the occurrence being solved. Empty
+    when `occ_date` is None — the series-wide default proposal isn't tied to
+    any real date, so per-date answers don't apply (same stance as
+    `_excepted_owners`)."""
+    if occ_date is None:
+        return {}
+    return {row["owner"]: row["state"] for row in db.availability_for_date(group_event_id, occ_date)}
+
+
 def _leg_participants(
     ge_row, leg: str, exclude_as_driver: frozenset[str] = frozenset(), exclude_entirely: frozenset[str] = frozenset(),
+    availability: dict[str, str] | None = None,
 ) -> tuple[list[LegParticipant], dict[str, str]]:
     """Build this leg's synthetic Trips from the event's live participant
     rows. Returns (participants, trip_id -> owner) — the id map is needed
     because `Trip.id` is the participant row's own id (a stable per-person
     per-event key), not their account owner id, and the solver's output
-    (`LegCar.carpool.riders`) only carries Trips."""
+    (`LegCar.carpool.riders`) only carries Trips.
+
+    `availability` maps owner -> per-date answer ('yes'|'no'|'unsure') for
+    the occurrence being solved. It overrides the static `can_drive`:
+    'no'/'unsure' means don't count on them driving that day (unsure IS a
+    no for planning purposes — the day-before prompt exists to firm it up);
+    'yes' promotes even a statically-can't-drive family for that one date.
+    """
     dest = Location(lat=ge_row["dest_lat"], lng=ge_row["dest_lng"], label=ge_row["dest_label"] or "")
     out: list[LegParticipant] = []
     id_to_owner: dict[str, str] = {}
@@ -825,10 +859,17 @@ def _leg_participants(
                 seats=row["seats"], share_ok=bool(row["share_ok"]),
             )
         id_to_owner[trip.id] = row["owner"]
+        state = (availability or {}).get(row["owner"])
+        if state == "yes":
+            can_drive = True
+        elif state in ("no", "unsure"):
+            can_drive = False
+        else:
+            can_drive = bool(row["can_drive"])
         out.append(LegParticipant(
             owner=row["owner"], trip=trip,
-            can_drive=bool(row["can_drive"]) and row["owner"] not in exclude_as_driver,
-            prefers_to_drive=bool(row["prefers_to_drive"]) and row["owner"] not in exclude_as_driver,
+            can_drive=can_drive and row["owner"] not in exclude_as_driver,
+            prefers_to_drive=can_drive and bool(row["prefers_to_drive"]) and row["owner"] not in exclude_as_driver,
         ))
     return out, id_to_owner
 
@@ -863,7 +904,10 @@ def _solve_and_persist_leg(
     """None means nobody's even joined this leg (once occurrence exceptions
     for `occ_date`, if any, are excluded) — nothing to propose."""
     exclude_entirely = _excepted_owners(ge_row["id"], occ_date, leg)
-    participants, id_to_owner = _leg_participants(ge_row, leg, exclude_as_driver, exclude_entirely)
+    availability = _availability_map(ge_row["id"], occ_date)
+    participants, id_to_owner = _leg_participants(
+        ge_row, leg, exclude_as_driver, exclude_entirely, availability
+    )
     if not participants:
         return None
     # Return legs are the dropoff model: everyone boards together at the
@@ -1092,6 +1136,38 @@ def unskip_occurrence(group_event_id: str, owner: str, occ_date: str, leg: str) 
         raise HTTPException(404, "no such group event for this owner")
     db.remove_occurrence_exception(group_event_id, owner, occ_date, leg)
     return _resolve_affected_legs(ge_row, occ_date, leg)
+
+
+class SetAvailabilityBody(BaseModel):
+    owner: str
+    occ_date: str   # real ISO date, e.g. '2026-07-07'
+    state: str      # 'yes' | 'no' | 'unsure'
+
+
+@app.post("/group-events/{group_event_id}/availability", response_model=ProposeGroupEventResponse)
+def set_availability(group_event_id: str, body: SetAvailabilityBody) -> ProposeGroupEventResponse:
+    """Answer "can you drive that day?" for one occurrence. Availability can
+    change who the solver picks, so BOTH legs are re-solved for that date —
+    driving is per-day, not per-leg (splitting it further wasn't asked for)."""
+    if body.state not in ("yes", "no", "unsure"):
+        raise HTTPException(422, "state must be 'yes', 'no', or 'unsure'")
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, body.owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    db.set_occurrence_availability(group_event_id, body.owner, body.occ_date, body.state)
+    return _resolve_affected_legs(ge_row, body.occ_date, "both")
+
+
+@app.delete("/group-events/{group_event_id}/availability", response_model=ProposeGroupEventResponse)
+def clear_availability(group_event_id: str, owner: str, occ_date: str) -> ProposeGroupEventResponse:
+    """Back to the static default for that date, re-solved."""
+    ge_row = db.get_group_event(group_event_id)
+    participant = db.get_participant(group_event_id, owner)
+    if ge_row is None or participant is None or participant["status"] != "joined":
+        raise HTTPException(404, "no such group event for this owner")
+    db.clear_occurrence_availability(group_event_id, owner, occ_date)
+    return _resolve_affected_legs(ge_row, occ_date, "both")
 
 
 @app.get("/geocode", response_model=GeocodeResponse)
