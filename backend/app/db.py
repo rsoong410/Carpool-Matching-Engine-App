@@ -36,6 +36,20 @@ def _connect() -> sqlite3.Connection:
 def init_db() -> None:
     conn = _connect()
     try:
+        # Self-heal: the event-family tables changed shape (single times
+        # replaced windows, per-leg can-drive, return address) and this file
+        # migrates via CREATE TABLE IF NOT EXISTS — an existing dev db would
+        # keep the OLD shape forever. Detect the old schema and drop the
+        # whole family; demo data loss is accepted (equivalent to deleting
+        # carpool.db by hand). Tests always start from a fresh file.
+        ge_cols = {r["name"] for r in conn.execute("PRAGMA table_info(group_events)").fetchall()}
+        if "out_arrival_earliest" in ge_cols:
+            for table in (
+                "assignment_members", "assignments", "occurrence_exceptions",
+                "occurrence_availability", "event_invites", "event_participants",
+                "group_events",
+            ):
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS users (
                    id        TEXT PRIMARY KEY,
@@ -140,10 +154,8 @@ def init_db() -> None:
                    dest_label           TEXT,
                    days                 TEXT NOT NULL,   -- JSON weekday array, same convention as events.days
                    two_way              INTEGER NOT NULL DEFAULT 0,
-                   out_arrival_earliest TEXT NOT NULL,
-                   out_arrival_latest   TEXT NOT NULL,
-                   ret_pickup_earliest  TEXT,             -- set only when two_way
-                   ret_pickup_latest    TEXT,
+                   out_arrive_by        TEXT NOT NULL,    -- the single shared "be there by" time
+                   ret_leave_at         TEXT,             -- when the event lets out (two_way only)
                    invite_code          TEXT NOT NULL,
                    created_at           TEXT NOT NULL
                )"""
@@ -162,12 +174,15 @@ def init_db() -> None:
                    origin_lat           REAL NOT NULL,
                    origin_lng           REAL NOT NULL,
                    origin_label         TEXT,
-                   out_pickup_earliest  TEXT,             -- set when join_outbound
-                   out_pickup_latest    TEXT,
-                   ret_arrival_earliest TEXT,              -- set when join_return
-                   ret_arrival_latest   TEXT,
-                   can_drive            INTEGER NOT NULL DEFAULT 0,
-                   prefers_to_drive     INTEGER NOT NULL DEFAULT 0,
+                   out_earliest_leave   TEXT,             -- set when join_outbound (single time)
+                   ret_home_by          TEXT,             -- set when join_return (single time)
+                   ret_dest_lat         REAL,             -- return drop-off; NULL = same as origin
+                   ret_dest_lng         REAL,
+                   ret_dest_label       TEXT,
+                   can_drive_out        INTEGER NOT NULL DEFAULT 0,
+                   prefers_drive_out    INTEGER NOT NULL DEFAULT 0,
+                   can_drive_ret        INTEGER NOT NULL DEFAULT 0,
+                   prefers_drive_ret    INTEGER NOT NULL DEFAULT 0,
                    seats                INTEGER NOT NULL DEFAULT 1,
                    share_ok             INTEGER NOT NULL DEFAULT 1,
                    join_outbound        INTEGER NOT NULL DEFAULT 1,
@@ -631,18 +646,17 @@ def remove_group_member(group_id: str, owner: str) -> bool:
 
 _PARTICIPANT_COLS = {
     "origin_lat", "origin_lng", "origin_label",
-    "out_pickup_earliest", "out_pickup_latest",
-    "ret_arrival_earliest", "ret_arrival_latest",
-    "can_drive", "prefers_to_drive", "seats", "share_ok",
-    "join_outbound", "join_return",
+    "out_earliest_leave", "ret_home_by",
+    "ret_dest_lat", "ret_dest_lng", "ret_dest_label",
+    "can_drive_out", "prefers_drive_out", "can_drive_ret", "prefers_drive_ret",
+    "seats", "share_ok", "join_outbound", "join_return",
 }
 
 
 def create_group_event(
     owner: str, group_event_id: str, group_id: str | None, title: str | None,
     dest_lat: float, dest_lng: float, dest_label: str | None, days: list[int],
-    two_way: bool, out_arrival_earliest: str, out_arrival_latest: str,
-    ret_pickup_earliest: str | None, ret_pickup_latest: str | None,
+    two_way: bool, out_arrive_by: str, ret_leave_at: str | None,
     creator_participant: dict,
 ) -> str:
     """Create the event spine AND join its creator as the first participant
@@ -656,13 +670,11 @@ def create_group_event(
         conn.execute(
             """INSERT INTO group_events
                (id, group_id, owner, title, dest_lat, dest_lng, dest_label, days,
-                two_way, out_arrival_earliest, out_arrival_latest,
-                ret_pickup_earliest, ret_pickup_latest, invite_code, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                two_way, out_arrive_by, ret_leave_at, invite_code, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 group_event_id, group_id, owner, title, dest_lat, dest_lng, dest_label,
-                json.dumps(days), int(two_way), out_arrival_earliest, out_arrival_latest,
-                ret_pickup_earliest, ret_pickup_latest, code, now,
+                json.dumps(days), int(two_way), out_arrive_by, ret_leave_at, code, now,
             ),
         )
         conn.commit()

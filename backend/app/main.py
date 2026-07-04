@@ -503,18 +503,23 @@ def remove_group_member(group_id: str, member_owner: str, owner: str) -> dict[st
 
 class ParticipantIn(BaseModel):
     """What one person brings to a group event — never a pre-declared role,
-    just their own constraints. `out_pickup_*` is required to join the
-    outbound leg, `ret_arrival_*` to join the return leg (validated against
-    the event's `two_way` + this body's own join flags in the endpoints
-    below, not here, so the error message can name the specific problem)."""
+    just their own constraints, as SINGLE times (the solver derives the
+    interval windows): `out_earliest_leave` = the earliest they can leave
+    home (required to join the outbound leg), `ret_home_by` = when they must
+    be home (required to join the return leg). Cross-field checks live in
+    `_validate_participant`, not here, so errors can name the problem.
+    Driving is per LEG — one family may be able to take everyone there but
+    not back. `ret_destination` = where they're dropped off coming back;
+    None = same as their origin."""
 
     origin: Location
-    out_pickup_earliest: datetime | None = None
-    out_pickup_latest: datetime | None = None
-    ret_arrival_earliest: datetime | None = None
-    ret_arrival_latest: datetime | None = None
-    can_drive: bool = False
-    prefers_to_drive: bool = False
+    out_earliest_leave: datetime | None = None
+    ret_home_by: datetime | None = None
+    ret_destination: Location | None = None
+    can_drive_out: bool = False
+    prefers_drive_out: bool = False
+    can_drive_ret: bool = False
+    prefers_drive_ret: bool = False
     seats: int = Field(1, ge=1)
     share_ok: bool = True
     join_outbound: bool = True
@@ -526,12 +531,13 @@ class ParticipantOut(BaseModel):
     owner: str
     username: str | None = None
     origin: Location
-    out_pickup_earliest: datetime | None = None
-    out_pickup_latest: datetime | None = None
-    ret_arrival_earliest: datetime | None = None
-    ret_arrival_latest: datetime | None = None
-    can_drive: bool
-    prefers_to_drive: bool
+    out_earliest_leave: datetime | None = None
+    ret_home_by: datetime | None = None
+    ret_destination: Location | None = None  # None = dropped at their origin
+    can_drive_out: bool
+    prefers_drive_out: bool
+    can_drive_ret: bool
+    prefers_drive_ret: bool
     seats: int
     share_ok: bool
     join_outbound: bool
@@ -555,10 +561,8 @@ class GroupEventOut(BaseModel):
     destination: Location
     days: list[int]
     two_way: bool
-    out_arrival_earliest: datetime
-    out_arrival_latest: datetime
-    ret_pickup_earliest: datetime | None = None  # set only when two_way
-    ret_pickup_latest: datetime | None = None
+    out_arrive_by: datetime                 # the single shared "be there by" time
+    ret_leave_at: datetime | None = None    # when the event lets out (two_way only)
     invite_code: str
     participants: list[ParticipantOut] = []
     # Every per-date drive answer on this event — shipped with the payload so
@@ -572,12 +576,18 @@ class GroupEventsResponse(BaseModel):
 
 
 def _participant_out(row) -> ParticipantOut:
+    ret_destination = None
+    if row["ret_dest_lat"] is not None and row["ret_dest_lng"] is not None:
+        ret_destination = Location(
+            lat=row["ret_dest_lat"], lng=row["ret_dest_lng"], label=row["ret_dest_label"] or ""
+        )
     return ParticipantOut(
         id=row["id"], owner=row["owner"], username=db.get_username(row["owner"]),
         origin=Location(lat=row["origin_lat"], lng=row["origin_lng"], label=row["origin_label"] or ""),
-        out_pickup_earliest=row["out_pickup_earliest"], out_pickup_latest=row["out_pickup_latest"],
-        ret_arrival_earliest=row["ret_arrival_earliest"], ret_arrival_latest=row["ret_arrival_latest"],
-        can_drive=bool(row["can_drive"]), prefers_to_drive=bool(row["prefers_to_drive"]),
+        out_earliest_leave=row["out_earliest_leave"], ret_home_by=row["ret_home_by"],
+        ret_destination=ret_destination,
+        can_drive_out=bool(row["can_drive_out"]), prefers_drive_out=bool(row["prefers_drive_out"]),
+        can_drive_ret=bool(row["can_drive_ret"]), prefers_drive_ret=bool(row["prefers_drive_ret"]),
         seats=row["seats"], share_ok=bool(row["share_ok"]),
         join_outbound=bool(row["join_outbound"]), join_return=bool(row["join_return"]),
         status=row["status"],
@@ -589,8 +599,7 @@ def _group_event_out(row) -> GroupEventOut:
         id=row["id"], group_id=row["group_id"], owner=row["owner"], title=row["title"],
         destination=Location(lat=row["dest_lat"], lng=row["dest_lng"], label=row["dest_label"] or ""),
         days=json.loads(row["days"]), two_way=bool(row["two_way"]),
-        out_arrival_earliest=row["out_arrival_earliest"], out_arrival_latest=row["out_arrival_latest"],
-        ret_pickup_earliest=row["ret_pickup_earliest"], ret_pickup_latest=row["ret_pickup_latest"],
+        out_arrive_by=row["out_arrive_by"], ret_leave_at=row["ret_leave_at"],
         invite_code=row["invite_code"],
         participants=[_participant_out(p) for p in db.list_participants(row["id"])],
         availability=[
@@ -600,29 +609,58 @@ def _group_event_out(row) -> GroupEventOut:
     )
 
 
-def _validate_participant(body: ParticipantIn, two_way: bool) -> None:
+def _validate_participant(body: ParticipantIn, ge_row_or_body) -> None:
     """The cross-field checks a bare Pydantic model can't express on its
-    own: each leg you join needs its own window, and you can't join a return
-    leg the event itself doesn't have."""
+    own: each leg you join needs its single time, the times must leave real
+    room against the event's shared anchors, and you can't join a return leg
+    the event itself doesn't have. `ge_row_or_body` is anything exposing
+    `two_way` / `out_arrive_by` / `ret_leave_at` (a db row or the create
+    body). Volunteering implies ability: prefers_drive_X forces can_drive_X
+    (normalized in place rather than rejected — the UI's single "Volunteer"
+    button sets both intents at once)."""
+    two_way = bool(ge_row_or_body["two_way"] if not isinstance(ge_row_or_body, BaseModel) else ge_row_or_body.two_way)
+    if isinstance(ge_row_or_body, BaseModel):
+        out_arrive_by = ge_row_or_body.out_arrive_by
+        ret_leave_at = ge_row_or_body.ret_leave_at
+    else:
+        out_arrive_by = datetime.fromisoformat(ge_row_or_body["out_arrive_by"])
+        ret_leave_at = (
+            datetime.fromisoformat(ge_row_or_body["ret_leave_at"]) if ge_row_or_body["ret_leave_at"] else None
+        )
+    if body.prefers_drive_out:
+        body.can_drive_out = True
+    if body.prefers_drive_ret:
+        body.can_drive_ret = True
     if not body.join_outbound and not body.join_return:
         raise HTTPException(422, "join at least one of outbound or return")
-    if body.join_outbound and (body.out_pickup_earliest is None or body.out_pickup_latest is None):
-        raise HTTPException(422, "out_pickup_earliest/latest are required to join the outbound leg")
+    if body.join_outbound:
+        if body.out_earliest_leave is None:
+            raise HTTPException(422, "out_earliest_leave is required to join the outbound leg")
+        if body.out_earliest_leave >= out_arrive_by:
+            raise HTTPException(
+                422, "your earliest leave time must be before the event's arrive-by time"
+            )
     if body.join_return:
         if not two_way:
             raise HTTPException(422, "this event has no return leg to join")
-        if body.ret_arrival_earliest is None or body.ret_arrival_latest is None:
-            raise HTTPException(422, "ret_arrival_earliest/latest are required to join the return leg")
+        if body.ret_home_by is None:
+            raise HTTPException(422, "ret_home_by is required to join the return leg")
+        if ret_leave_at is not None and ret_leave_at >= body.ret_home_by:
+            raise HTTPException(
+                422, "your be-home-by time must be after the event's leave-at time"
+            )
 
 
 def _participant_fields(body: ParticipantIn) -> dict:
     return {
         "origin_lat": body.origin.lat, "origin_lng": body.origin.lng, "origin_label": body.origin.label,
-        "out_pickup_earliest": body.out_pickup_earliest.isoformat() if body.out_pickup_earliest else None,
-        "out_pickup_latest": body.out_pickup_latest.isoformat() if body.out_pickup_latest else None,
-        "ret_arrival_earliest": body.ret_arrival_earliest.isoformat() if body.ret_arrival_earliest else None,
-        "ret_arrival_latest": body.ret_arrival_latest.isoformat() if body.ret_arrival_latest else None,
-        "can_drive": int(body.can_drive), "prefers_to_drive": int(body.prefers_to_drive),
+        "out_earliest_leave": body.out_earliest_leave.isoformat() if body.out_earliest_leave else None,
+        "ret_home_by": body.ret_home_by.isoformat() if body.ret_home_by else None,
+        "ret_dest_lat": body.ret_destination.lat if body.ret_destination else None,
+        "ret_dest_lng": body.ret_destination.lng if body.ret_destination else None,
+        "ret_dest_label": body.ret_destination.label if body.ret_destination else None,
+        "can_drive_out": int(body.can_drive_out), "prefers_drive_out": int(body.prefers_drive_out),
+        "can_drive_ret": int(body.can_drive_ret), "prefers_drive_ret": int(body.prefers_drive_ret),
         "seats": body.seats, "share_ok": int(body.share_ok),
         "join_outbound": int(body.join_outbound), "join_return": int(body.join_return),
     }
@@ -635,10 +673,8 @@ class CreateGroupEventBody(BaseModel):
     destination: Location
     days: list[int] = []
     two_way: bool = False
-    out_arrival_earliest: datetime
-    out_arrival_latest: datetime
-    ret_pickup_earliest: datetime | None = None
-    ret_pickup_latest: datetime | None = None
+    out_arrive_by: datetime                 # the single shared "be there by" time
+    ret_leave_at: datetime | None = None    # when the event lets out (two_way only)
     participant: ParticipantIn  # the creator's own origin/times/can-drive
 
 
@@ -646,16 +682,15 @@ class CreateGroupEventBody(BaseModel):
 def create_group_event(body: CreateGroupEventBody) -> GroupEventOut:
     if body.group_id is not None and not db.is_group_member(body.group_id, body.owner):
         raise HTTPException(403, "you must be a member of this group to post an event to it")
-    if body.two_way and (body.ret_pickup_earliest is None or body.ret_pickup_latest is None):
-        raise HTTPException(422, "ret_pickup_earliest/latest are required for a two-way event")
-    _validate_participant(body.participant, body.two_way)
+    if body.two_way and body.ret_leave_at is None:
+        raise HTTPException(422, "ret_leave_at is required for a two-way event")
+    _validate_participant(body.participant, body)
     group_event_id = uuid4().hex
     db.create_group_event(
         body.owner, group_event_id, body.group_id, body.title,
         body.destination.lat, body.destination.lng, body.destination.label, body.days,
-        body.two_way, body.out_arrival_earliest.isoformat(), body.out_arrival_latest.isoformat(),
-        body.ret_pickup_earliest.isoformat() if body.ret_pickup_earliest else None,
-        body.ret_pickup_latest.isoformat() if body.ret_pickup_latest else None,
+        body.two_way, body.out_arrive_by.isoformat(),
+        body.ret_leave_at.isoformat() if body.ret_leave_at else None,
         _participant_fields(body.participant),
     )
     return _group_event_out(db.get_group_event(group_event_id))
@@ -720,7 +755,7 @@ def redeem_group_event(body: RedeemGroupEventBody) -> GroupEventOut:
     row = db.get_group_event_by_invite_code(body.code.strip().upper())
     if row is None:
         raise HTTPException(404, "invalid invite code")
-    _validate_participant(body.participant, bool(row["two_way"]))
+    _validate_participant(body.participant, row)
     db.upsert_participant(row["id"], body.owner, _participant_fields(body.participant))
     return _group_event_out(row)
 
@@ -739,7 +774,7 @@ def join_group_event(group_event_id: str, body: JoinGroupEventBody) -> GroupEven
         raise HTTPException(404, "no such group event")
     if row["group_id"] is None or not db.is_group_member(row["group_id"], body.owner):
         raise HTTPException(403, "you must be a member of this event's group to join it")
-    _validate_participant(body.participant, bool(row["two_way"]))
+    _validate_participant(body.participant, row)
     db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
     return _group_event_out(row)
 
@@ -756,7 +791,7 @@ def update_participation(group_event_id: str, body: JoinGroupEventBody) -> Group
         raise HTTPException(404, "no such group event")
     if participant is None or participant["status"] != "joined":
         raise HTTPException(404, "you haven't joined this event yet")
-    _validate_participant(body.participant, bool(row["two_way"]))
+    _validate_participant(body.participant, row)
     db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
     return _group_event_out(row)
 
@@ -817,7 +852,7 @@ def respond_event_invite(group_event_id: str, body: RespondEventInviteBody) -> G
     row = db.get_group_event(group_event_id)
     if row is None:
         raise HTTPException(404, "this event no longer exists")
-    _validate_participant(body.participant, bool(row["two_way"]))
+    _validate_participant(body.participant, row)
     db.upsert_participant(group_event_id, body.owner, _participant_fields(body.participant))
     db.set_event_invite_status(group_event_id, body.owner, "accepted")
     return _group_event_out(row)
@@ -830,6 +865,13 @@ def respond_event_invite(group_event_id: str, body: RespondEventInviteBody) -> G
 # db.create_assignment_generation), and lets each affected person accept or
 # decline their own row. Nobody's role is ever chosen up front by a person;
 # it's always this solver's output.
+
+# How long after the event's shared "leave there at" the return boarding can
+# still happen — everyone boards together when the event lets out, with a
+# little slack for gathering the group. Too tight and a chained multi-drop
+# return could go infeasible; this is the knob (see _leg_participants).
+RET_PICKUP_TOLERANCE_MIN = 15
+
 
 def _excepted_owners(group_event_id: str, occ_date: str | None, leg: str) -> frozenset[str]:
     """Who's dropped out ENTIRELY for this one date (not just as a driver
@@ -865,10 +907,22 @@ def _leg_participants(
     (`LegCar.carpool.riders`) only carries Trips.
 
     `availability` maps owner -> per-date answer ('yes'|'no'|'unsure') for
-    the occurrence being solved. It overrides the static `can_drive`:
-    'no'/'unsure' means don't count on them driving that day (unsure IS a
-    no for planning purposes — the day-before prompt exists to firm it up);
-    'yes' promotes even a statically-can't-drive family for that one date.
+    the occurrence being solved. It overrides the leg's static can-drive
+    flag: 'no'/'unsure' means don't count on them driving that day (unsure
+    IS a no for planning purposes — the day-before prompt exists to firm it
+    up); 'yes' promotes even a statically-can't-drive family for that date.
+
+    People enter SINGLE times; the interval windows the solver needs are
+    derived here:
+      outbound: pickup = [my earliest leave, arrive-by],
+                arrival = [my earliest leave, arrive-by]
+                (arrival.earliest only needs to satisfy the model validators;
+                early arrival never binds anyway — Assumption 2);
+      return:   pickup = [leave-at, leave-at + RET_PICKUP_TOLERANCE_MIN]
+                (everyone boards when the event lets out, with a little slack
+                for gathering the group),
+                arrival = [leave-at, my be-home-by],
+                destination = my return drop-off if set, else my origin.
     """
     dest = Location(lat=ge_row["dest_lat"], lng=ge_row["dest_lng"], label=ge_row["dest_label"] or "")
     out: list[LegParticipant] = []
@@ -881,21 +935,35 @@ def _leg_participants(
         if leg == "outbound":
             if not row["join_outbound"]:
                 continue
+            arrive_by = ge_row["out_arrive_by"]
             trip = Trip(
                 id=row["id"], family=family, role=Role.RIDER, origin=origin, destination=dest,
-                pickup=TimeWindow(earliest=row["out_pickup_earliest"], latest=row["out_pickup_latest"]),
-                arrival=TimeWindow(earliest=ge_row["out_arrival_earliest"], latest=ge_row["out_arrival_latest"]),
+                pickup=TimeWindow(earliest=row["out_earliest_leave"], latest=arrive_by),
+                arrival=TimeWindow(earliest=row["out_earliest_leave"], latest=arrive_by),
                 seats=row["seats"], share_ok=bool(row["share_ok"]),
             )
+            leg_can = bool(row["can_drive_out"])
+            leg_prefers = bool(row["prefers_drive_out"])
         else:
             if not row["join_return"]:
                 continue
+            home = origin
+            if row["ret_dest_lat"] is not None and row["ret_dest_lng"] is not None:
+                home = Location(
+                    lat=row["ret_dest_lat"], lng=row["ret_dest_lng"], label=row["ret_dest_label"] or ""
+                )
+            leave_at = datetime.fromisoformat(ge_row["ret_leave_at"])
             trip = Trip(
-                id=row["id"], family=family, role=Role.RIDER, origin=dest, destination=origin,
-                pickup=TimeWindow(earliest=ge_row["ret_pickup_earliest"], latest=ge_row["ret_pickup_latest"]),
-                arrival=TimeWindow(earliest=row["ret_arrival_earliest"], latest=row["ret_arrival_latest"]),
+                id=row["id"], family=family, role=Role.RIDER, origin=dest, destination=home,
+                pickup=TimeWindow(
+                    earliest=leave_at,
+                    latest=leave_at + timedelta(minutes=RET_PICKUP_TOLERANCE_MIN),
+                ),
+                arrival=TimeWindow(earliest=leave_at, latest=row["ret_home_by"]),
                 seats=row["seats"], share_ok=bool(row["share_ok"]),
             )
+            leg_can = bool(row["can_drive_ret"])
+            leg_prefers = bool(row["prefers_drive_ret"])
         id_to_owner[trip.id] = row["owner"]
         state = (availability or {}).get(row["owner"])
         if state == "yes":
@@ -903,11 +971,11 @@ def _leg_participants(
         elif state in ("no", "unsure"):
             can_drive = False
         else:
-            can_drive = bool(row["can_drive"])
+            can_drive = leg_can
         out.append(LegParticipant(
             owner=row["owner"], trip=trip,
             can_drive=can_drive and row["owner"] not in exclude_as_driver,
-            prefers_to_drive=can_drive and bool(row["prefers_to_drive"]) and row["owner"] not in exclude_as_driver,
+            prefers_to_drive=can_drive and leg_prefers and row["owner"] not in exclude_as_driver,
         ))
     return out, id_to_owner
 

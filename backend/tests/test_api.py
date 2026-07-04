@@ -215,21 +215,29 @@ def test_leaving_a_group_removes_membership_but_owner_can_remove_others():
     ).json()["removed"] is True
 
 
-def _participant(lat, lng, out=True, ret=False, two_way=False, can_drive=False, seats=1, prefers=False):
+def _participant(lat, lng, out=True, ret=False, two_way=False, can_drive=False, seats=1, prefers=False,
+                 can_drive_out=None, can_drive_ret=None, ret_destination=None):
     """A ParticipantIn body for the group-event tests. `out`/`ret` control
-    join_outbound/join_return; only include the windows a joined leg needs."""
+    join_outbound/join_return; only include the single time a joined leg
+    needs. The convenience `can_drive`/`prefers` kwargs apply to BOTH legs
+    (most tests don't care about the split); pass `can_drive_out`/
+    `can_drive_ret` explicitly to differ per leg."""
     d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     body = {
         "origin": {"lat": lat, "lng": lng, "label": "Home"},
-        "can_drive": can_drive, "prefers_to_drive": prefers, "seats": seats,
+        "can_drive_out": can_drive if can_drive_out is None else can_drive_out,
+        "prefers_drive_out": prefers,
+        "can_drive_ret": can_drive if can_drive_ret is None else can_drive_ret,
+        "prefers_drive_ret": prefers,
+        "seats": seats,
         "join_outbound": out, "join_return": ret,
     }
     if out:
-        body["out_pickup_earliest"] = f"{d}T07:30:00"
-        body["out_pickup_latest"] = f"{d}T07:50:00"
+        body["out_earliest_leave"] = f"{d}T07:30:00"
     if ret:
-        body["ret_arrival_earliest"] = f"{d}T15:30:00"
-        body["ret_arrival_latest"] = f"{d}T16:00:00"
+        body["ret_home_by"] = f"{d}T16:00:00"
+    if ret_destination is not None:
+        body["ret_destination"] = ret_destination
     return body
 
 
@@ -237,12 +245,11 @@ def _group_event_body(owner_token, two_way=False, participant=None):
     d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     body = {
         "owner": owner_token, "destination": PARK, "days": [], "two_way": two_way,
-        "out_arrival_earliest": f"{d}T08:00:00", "out_arrival_latest": f"{d}T08:20:00",
+        "out_arrive_by": f"{d}T08:20:00",
         "participant": participant or _participant(37.7560, -122.4290),
     }
     if two_way:
-        body["ret_pickup_earliest"] = f"{d}T15:00:00"
-        body["ret_pickup_latest"] = f"{d}T15:20:00"
+        body["ret_leave_at"] = f"{d}T15:00:00"
     return body
 
 
@@ -252,7 +259,7 @@ def test_create_group_event_adds_creator_as_participant():
     assert ge["destination"]["label"] == PARK["label"]
     assert len(ge["participants"]) == 1
     assert ge["participants"][0]["owner"] == owner["token"]
-    assert ge["participants"][0]["can_drive"] is False
+    assert ge["participants"][0]["can_drive_out"] is False
     assert len(ge["invite_code"]) == 6
 
     listed = client.get("/group-events", params={"owner": owner["token"]}).json()["group_events"]
@@ -270,7 +277,7 @@ def test_join_group_event_via_code():
     }).json()
     assert len(joined["participants"]) == 2
     riders_by_owner = {p["owner"]: p for p in joined["participants"]}
-    assert riders_by_owner[rider["token"]]["can_drive"] is True
+    assert riders_by_owner[rider["token"]]["can_drive_out"] is True
 
     assert client.post("/group-events/redeem", json={
         "owner": rider["token"], "code": "ZZZZZZ", "participant": _participant(37.75, -122.42),
@@ -297,17 +304,17 @@ def test_join_group_event_via_group_membership_requires_membership():
 
 def test_per_leg_opt_in_validation():
     owner = client.post("/signup", json={"username": f"ge-leg-o-{os.getpid()}", "password": "secret"}).json()
-    # Two-way event requires a return pickup window at creation time.
+    # Two-way event requires its leave-there-at time at creation time.
     d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
     bad = {
         "owner": owner["token"], "destination": PARK, "days": [], "two_way": True,
-        "out_arrival_earliest": f"{d}T08:00:00", "out_arrival_latest": f"{d}T08:20:00",
+        "out_arrive_by": f"{d}T08:20:00",
         "participant": _participant(37.7560, -122.4290),
     }
     assert client.post("/group-events", json=bad).status_code == 422
 
     ge = client.post("/group-events", json=_group_event_body(owner["token"], two_way=True)).json()
-    assert ge["ret_pickup_earliest"] is not None
+    assert ge["ret_leave_at"] is not None
 
     # Joining the return leg on a one-way event is rejected.
     oneway = client.post("/group-events", json=_group_event_body(owner["token"])).json()
@@ -317,7 +324,7 @@ def test_per_leg_opt_in_validation():
         "participant": _participant(37.7570, -122.4275, out=False, ret=True),
     }).status_code == 422
 
-    # Joining a leg without giving its window is rejected.
+    # Joining a leg without giving its single time is rejected.
     assert client.post("/group-events/redeem", json={
         "owner": rider["token"], "code": oneway["invite_code"],
         "participant": {"origin": {"lat": 37.75, "lng": -122.42}, "join_outbound": True, "join_return": False},
@@ -354,7 +361,7 @@ def test_leaving_a_group_event_hides_it_from_the_list_but_can_rejoin():
     }).json()
     rider_rows = [p for p in rejoined["participants"] if p["owner"] == rider["token"]]
     assert len(rider_rows) == 1
-    assert rider_rows[0]["can_drive"] is True
+    assert rider_rows[0]["can_drive_out"] is True
 
 
 def test_patch_participation_after_leaving_does_not_silently_rejoin():
@@ -386,7 +393,74 @@ def test_update_participation_changes_own_join_but_requires_having_joined():
         "owner": owner["token"], "participant": _participant(37.7560, -122.4290, can_drive=True, seats=4),
     }).json()
     mine = next(p for p in updated["participants"] if p["owner"] == owner["token"])
-    assert mine["can_drive"] is True and mine["seats"] == 4
+    assert mine["can_drive_out"] is True and mine["seats"] == 4
+
+
+def test_single_time_ordering_is_validated():
+    """The single-time model still catches impossible inputs: leaving after
+    the event starts, or needing to be home before it even lets out."""
+    owner = client.post("/signup", json={"username": f"ord-o-{os.getpid()}", "password": "secret"}).json()
+    d = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    late_leave = _participant(37.7560, -122.4290)
+    late_leave["out_earliest_leave"] = f"{d}T09:00:00"   # after the 08:20 arrive-by
+    body = _group_event_body(owner["token"], participant=late_leave)
+    assert client.post("/group-events", json=body).status_code == 422
+
+    impossible_home = _participant(37.7560, -122.4290, out=True, ret=True, two_way=True)
+    impossible_home["ret_home_by"] = f"{d}T14:00:00"     # before the 15:00 leave-at
+    body = _group_event_body(owner["token"], two_way=True, participant=impossible_home)
+    assert client.post("/group-events", json=body).status_code == 422
+
+
+def test_can_drive_one_leg_only_is_never_the_other_legs_driver():
+    """Per-leg driving: a family that can take everyone THERE but not back
+    drives outbound and rides home; the family that can only drive back
+    covers the return."""
+    a = client.post("/signup", json={"username": f"leg-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], two_way=True,
+        participant=_participant(37.7560, -122.4290, out=True, ret=True, two_way=True,
+                                 can_drive_out=True, can_drive_ret=False, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"leg-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275, out=True, ret=True,
+                                    can_drive_out=False, can_drive_ret=True, seats=3),
+    })
+
+    resp = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    assert {c["driver_owner"] for c in resp["outbound"]["cars"]} == {a["token"]}
+    assert {c["driver_owner"] for c in resp["return_leg"]["cars"]} == {b["token"]}
+
+
+def test_return_dropoff_address_is_where_they_get_out():
+    """A family dropped somewhere OTHER than home (grandma's, practice) —
+    the return-leg trip's destination is their chosen drop-off, visible in
+    the dropoff timeline stops."""
+    a = client.post("/signup", json={"username": f"rda-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], two_way=True,
+        participant=_participant(37.7560, -122.4290, out=True, ret=True, two_way=True,
+                                 can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"rda-b-{os.getpid()}", "password": "secret"}).json()
+    grandma = {"lat": 37.7800, "lng": -122.4000, "label": "Grandma's"}
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275, out=True, ret=True, ret_destination=grandma),
+    })
+
+    # The stored participation echoes the drop-off back.
+    view = client.get(f"/group-events/{ge['id']}", params={"owner": b["token"]}).json()
+    mine = next(p for p in view["participants"] if p["owner"] == b["token"])
+    assert mine["ret_destination"]["label"] == "Grandma's"
+
+    resp = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    ret_car = resp["return_leg"]["cars"][0]
+    rider_trip = next(r for r in ret_car["carpool"]["riders"])
+    assert rider_trip["destination"]["label"] == "Grandma's"
 
 
 def test_proposal_assigns_a_driver_and_riders_role_is_output():
