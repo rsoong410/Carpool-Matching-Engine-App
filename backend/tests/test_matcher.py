@@ -173,3 +173,84 @@ def test_days_overlap_two_one_time_events_same_fixture_date():
     driver = _driver("D", 37.76, -122.43, seats=3)
     rider = _rider("R", 37.77, -122.42)
     assert days_overlap([], driver, [], rider) is True  # both fall on the same Tuesday
+
+
+# --- dropoff mode (return legs: shared boarding point, per-rider homes) -----
+def _home_trip(id: str, home_lat: float, home_lng: float, home_by: tuple[int, int],
+               seats: int = 1, role: Role = Role.RIDER) -> Trip:
+    """A RETURN-leg synthetic trip: boards at SCHOOL inside a shared window,
+    must be at their OWN home by `home_by`."""
+    return Trip(
+        id=id, family=f"Family {id}", role=role,
+        origin=SCHOOL, destination=Location(lat=home_lat, lng=home_lng, label=f"{id} home"),
+        pickup=_w(15, 0, 15, 15), arrival=TimeWindow(earliest=_t(15, 0), latest=_t(*home_by)),
+        seats=seats,
+    )
+
+
+def test_dropoff_two_different_homes_share_one_car():
+    """The whole point of dropoff mode: riders with DIFFERENT homes share a car
+    (the classic model's same-destination filter made this impossible)."""
+    from app.matcher import (
+        build_dropoff_timeline,
+        feasible_dropoff_schedule,
+        passes_cheap_filters_dropoff,
+    )
+    driver = _home_trip("D", 37.7600, -122.4300, (16, 30), seats=3, role=Role.DRIVER)
+    a = _home_trip("A", 37.7700, -122.4200, (16, 30))
+    b = _home_trip("B", 37.7800, -122.4100, (16, 30))
+
+    # Both riders pass the dropoff cheap filter despite different destinations.
+    assert passes_cheap_filters_dropoff(a, driver, 3)
+    assert passes_cheap_filters_dropoff(b, driver, 3)
+
+    sched = feasible_dropoff_schedule(HaversineRouter(), driver, [a, b])
+    assert sched is not None
+    assert sched.detour_minutes > 0  # detouring past two homes costs something
+
+    timeline = build_dropoff_timeline(HaversineRouter(), driver, [a, b], sched.earliest_departure)
+    assert [s.kind for s in timeline] == ["depart", "dropoff", "dropoff", "arrive"]
+    # ETAs are non-decreasing along the route.
+    times = [s.time for s in timeline]
+    assert times == sorted(times)
+
+
+def test_dropoff_riders_own_deadline_binds_at_their_stop():
+    """A rider whose home deadline can't be met AT THEIR DROP STOP makes the
+    order infeasible — their window binds at their own offset, not the end."""
+    from app.matcher import feasible_dropoff_schedule
+    driver = _home_trip("D", 37.7600, -122.4300, (17, 0), seats=3, role=Role.DRIVER)
+    # Rider whose home is a real drive away but who must be home by 15:01 —
+    # even leaving at the earliest boarding instant can't make it.
+    impossible = _home_trip("X", 37.8400, -122.3500, (15, 1))
+    assert feasible_dropoff_schedule(HaversineRouter(), driver, [impossible]) is None
+
+    # Same rider with a sane deadline is fine.
+    fine = _home_trip("X", 37.8400, -122.3500, (16, 30))
+    assert feasible_dropoff_schedule(HaversineRouter(), driver, [fine]) is not None
+
+
+def test_dropoff_cheap_filter_requires_shared_boarding_not_shared_home():
+    from app.matcher import passes_cheap_filters_dropoff
+    driver = _home_trip("D", 37.7600, -122.4300, (17, 0), seats=3, role=Role.DRIVER)
+
+    # Different home (destination) is FINE.
+    other_home = _home_trip("A", 37.7900, -122.4000, (17, 0))
+    assert passes_cheap_filters_dropoff(other_home, driver, 3)
+
+    # Boarding somewhere else entirely is not.
+    elsewhere = Trip(
+        id="E", family="Family E", role=Role.RIDER,
+        origin=Location(lat=37.7000, lng=-122.5000, label="elsewhere"),
+        destination=Location(lat=37.7900, lng=-122.4000, label="E home"),
+        pickup=_w(15, 0, 15, 15), arrival=_w(15, 0, 17, 0), seats=1,
+    )
+    assert not passes_cheap_filters_dropoff(elsewhere, driver, 3)
+
+    # A boarding window that can't overlap the driver's is not either.
+    late = Trip(
+        id="L", family="Family L", role=Role.RIDER,
+        origin=SCHOOL, destination=Location(lat=37.7900, lng=-122.4000, label="L home"),
+        pickup=_w(18, 0, 18, 30), arrival=_w(18, 0, 19, 0), seats=1,
+    )
+    assert not passes_cheap_filters_dropoff(late, driver, 3)

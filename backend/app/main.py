@@ -34,8 +34,10 @@ from app.geocoding import GeocodingError, NominatimGeocoder
 from app.group_matcher import LegParticipant, assign_roles
 from app.matcher import (
     GRACE_MINUTES_PER_PICKUP,
+    build_dropoff_timeline,
     build_timeline,
     days_overlap,
+    feasible_dropoff_schedule,
     feasible_schedule,
     match,
     same_destination,
@@ -93,11 +95,19 @@ def _add_geometry(carpool: Carpool) -> None:
     """
     if _geometry is None:
         return
-    stops = [
-        carpool.driver.origin,
-        *(r.origin for r in carpool.riders),
-        carpool.driver.destination,
-    ]
+    if carpool.leg_mode == "dropoff":
+        # Return leg: shared boarding point -> each rider's own home -> driver's home.
+        stops = [
+            carpool.driver.origin,
+            *(r.destination for r in carpool.riders),
+            carpool.driver.destination,
+        ]
+    else:
+        stops = [
+            carpool.driver.origin,
+            *(r.origin for r in carpool.riders),
+            carpool.driver.destination,
+        ]
     try:
         carpool.route_geometry = _geometry.route_geometry(stops)
     except OsrmError:
@@ -856,7 +866,10 @@ def _solve_and_persist_leg(
     participants, id_to_owner = _leg_participants(ge_row, leg, exclude_as_driver, exclude_entirely)
     if not participants:
         return None
-    result = assign_roles(_router, participants)
+    # Return legs are the dropoff model: everyone boards together at the
+    # event, each family is dropped at their OWN home.
+    mode = "dropoff" if leg == "return" else "pickup"
+    result = assign_roles(_router, participants, mode)
     cars_for_db = [
         {
             "driver_owner": car.driver_owner,
@@ -944,14 +957,20 @@ def _leg_out_from_latest_generation(ge_row, leg: str, occ_date: str | None) -> P
         ]
         carpool = None
         if driver_trip is not None:
-            sched = feasible_schedule(_router, driver_trip, rider_trips)
+            # Same mode split as _solve_and_persist_leg — a return leg's car
+            # must be rebuilt with the dropoff math or this stale-view path
+            # would silently render it as carpool=None.
+            mode = "dropoff" if leg == "return" else "pickup"
+            feas = feasible_dropoff_schedule if mode == "dropoff" else feasible_schedule
+            timeline_fn = build_dropoff_timeline if mode == "dropoff" else build_timeline
+            sched = feas(_router, driver_trip, rider_trips)
             if sched is not None:
                 carpool = Carpool(
-                    driver=driver_trip, riders=rider_trips,
+                    driver=driver_trip, riders=rider_trips, leg_mode=mode,
                     total_detour_minutes=sched.detour_minutes, estimated_arrival=sched.arrival_if_earliest,
                     estimated_arrival_latest=sched.arrival_if_earliest
                     + timedelta(minutes=GRACE_MINUTES_PER_PICKUP * len(rider_trips)),
-                    timeline=build_timeline(_router, driver_trip, rider_trips, sched.earliest_departure),
+                    timeline=timeline_fn(_router, driver_trip, rider_trips, sched.earliest_departure),
                 )
         cars_out.append(ProposedCarOut(
             id=a_row["id"], driver_owner=a_row["driver_owner"], carpool=carpool,

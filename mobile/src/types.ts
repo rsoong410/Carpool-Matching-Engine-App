@@ -41,7 +41,7 @@ export interface Trip {
 }
 
 export interface StopTime {
-  kind: 'depart' | 'pickup' | 'arrive';
+  kind: 'depart' | 'pickup' | 'dropoff' | 'arrive';
   label: string;
   time: string; // ISO datetime
   // Upper end of the per-stop grace window; null on the depart stop.
@@ -51,6 +51,9 @@ export interface StopTime {
 export interface Carpool {
   driver: Trip;
   riders: Trip[];
+  // How to read `riders`: 'pickup' (collect everyone, one shared destination)
+  // or 'dropoff' (return legs — board together, each dropped at their own home).
+  leg_mode?: 'pickup' | 'dropoff';
   total_detour_minutes: number | null;
   estimated_arrival: string | null; // ISO datetime
   estimated_arrival_latest: string | null; // upper end of the arrival grace window

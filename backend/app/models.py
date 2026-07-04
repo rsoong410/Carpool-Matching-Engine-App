@@ -152,12 +152,15 @@ class Trip(BaseModel):
 class StopTime(BaseModel):
     """One event on a carpool's itinerary, with its estimated clock time.
 
-    `kind` is 'depart' (driver leaves origin), 'pickup' (collect a rider), or
-    'arrive' (reach the destination). Times assume the driver leaves at the
-    earliest feasible moment (the no-waiting model), so they are concrete ETAs.
+    `kind` is 'depart' (driver leaves origin), 'pickup' (collect a rider),
+    'dropoff' (leave a rider at their own destination — return legs, where
+    everyone boards together but goes home to different places), or 'arrive'
+    (the driver reaches their final stop). Times assume the driver leaves at
+    the earliest feasible moment (the no-waiting model), so they are concrete
+    ETAs.
     """
 
-    kind: Literal["depart", "pickup", "arrive"]
+    kind: Literal["depart", "pickup", "dropoff", "arrive"]
     label: str          # human text, e.g. "Pick up The Lees"
     time: datetime
     # Upper end of a small grace window: each pickup may take a couple of
@@ -175,6 +178,11 @@ class Carpool(BaseModel):
 
     driver: Trip
     riders: list[Trip] = Field(default_factory=list)
+
+    # How to read `riders`: 'pickup' (classic — collect everyone, one shared
+    # destination) or 'dropoff' (return legs — everyone boards together at the
+    # shared origin, each rider is dropped at their OWN destination in order).
+    leg_mode: Literal["pickup", "dropoff"] = "pickup"
 
     # Filled in later, once we have a RoutingProvider:
     total_detour_minutes: float | None = None

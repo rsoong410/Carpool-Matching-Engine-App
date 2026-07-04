@@ -38,13 +38,18 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+from typing import Literal
+
 from app.matcher import (
     GRACE_MINUTES_PER_PICKUP,
     _can_share,
     _feasible_candidate_count,
+    build_dropoff_timeline,
     build_timeline,
+    feasible_dropoff_schedule,
     feasible_schedule,
     passes_cheap_filters,
+    passes_cheap_filters_dropoff,
 )
 from app.models import Carpool, Trip
 from app.routing.base import RoutingProvider
@@ -75,8 +80,21 @@ class LegAssignment:
     unmatched_owners: list[str] = field(default_factory=list)
 
 
-def _build_carpool(router: RoutingProvider, driver_trip: Trip, riders: list[Trip]) -> Carpool:
-    sched = feasible_schedule(router, driver_trip, riders)
+LegMode = Literal["pickup", "dropoff"]
+
+
+def _fns_for_mode(mode: LegMode):
+    """The (cheap filter, feasibility, timeline) trio for one leg model."""
+    if mode == "dropoff":
+        return passes_cheap_filters_dropoff, feasible_dropoff_schedule, build_dropoff_timeline
+    return passes_cheap_filters, feasible_schedule, build_timeline
+
+
+def _build_carpool(
+    router: RoutingProvider, driver_trip: Trip, riders: list[Trip], mode: LegMode = "pickup"
+) -> Carpool:
+    _cheap, feas, timeline_fn = _fns_for_mode(mode)
+    sched = feas(router, driver_trip, riders)
     if sched is None:
         # Only reachable if a manifest we already proved feasible incrementally
         # somehow isn't feasible as a whole — never, given `manifests` is only
@@ -87,11 +105,12 @@ def _build_carpool(router: RoutingProvider, driver_trip: Trip, riders: list[Trip
     return Carpool(
         driver=driver_trip,
         riders=riders,
+        leg_mode=mode,
         total_detour_minutes=sched.detour_minutes,
         estimated_arrival=sched.arrival_if_earliest,
         estimated_arrival_latest=sched.arrival_if_earliest
         + timedelta(minutes=GRACE_MINUTES_PER_PICKUP * len(riders)),
-        timeline=build_timeline(router, driver_trip, riders, sched.earliest_departure),
+        timeline=timeline_fn(router, driver_trip, riders, sched.earliest_departure),
     )
 
 
@@ -103,11 +122,24 @@ def _solo_feasible(router: RoutingProvider, trip: Trip) -> bool:
     time to reach the destination can't be a driver (not even of themselves)
     and shouldn't be forced into one, which would otherwise build a
     contradictory, un-renderable Carpool downstream."""
+    # With no riders, pickup and dropoff mode are the same route
+    # (origin -> destination), so the classic check covers both.
     return feasible_schedule(router, trip, []) is not None
 
 
-def assign_roles(router: RoutingProvider, participants: list[LegParticipant]) -> LegAssignment:
-    """Decide who drives, who rides (and in what order), for ONE leg."""
+def assign_roles(
+    router: RoutingProvider,
+    participants: list[LegParticipant],
+    mode: LegMode = "pickup",
+) -> LegAssignment:
+    """Decide who drives, who rides (and in what order), for ONE leg.
+
+    `mode` picks the leg model: 'pickup' (outbound — collect everyone, one
+    shared destination) or 'dropoff' (return — everyone boards together,
+    each rider dropped at their OWN home). The greedy loop is identical;
+    only the feasibility/cheap-filter/timeline trio changes.
+    """
+    cheap, feas, _timeline_fn = _fns_for_mode(mode)
     by_owner = {p.owner: p for p in participants}
     driver_candidates = [p for p in participants if p.can_drive]
 
@@ -137,7 +169,7 @@ def assign_roles(router: RoutingProvider, participants: list[LegParticipant]) ->
 
     def constraint_count(p: LegParticipant) -> int:
         other_driver_trips = [d.trip for d in driver_candidates if d.owner != p.owner]
-        return _feasible_candidate_count(router, p.trip, other_driver_trips)
+        return _feasible_candidate_count(router, p.trip, other_driver_trips, mode)
 
     order = sorted(
         remaining,
@@ -160,13 +192,13 @@ def assign_roles(router: RoutingProvider, participants: list[LegParticipant]) ->
                 continue  # can't ride in a car you haven't even decided to open
             manifest = manifests.get(d.owner, [])
             seats_remaining = d.trip.seats - sum(r.seats for r in manifest)
-            if not passes_cheap_filters(p.trip, d.trip, seats_remaining):
+            if not cheap(p.trip, d.trip, seats_remaining):
                 continue
             if not _can_share(p.trip, manifest):
                 continue
             for pos in range(len(manifest) + 1):
                 trial = manifest[:pos] + [p.trip] + manifest[pos:]
-                sched = feasible_schedule(router, d.trip, trial)
+                sched = feas(router, d.trip, trial)
                 if sched is None:
                     continue
                 added = sched.detour_minutes - current_detour.get(d.owner, 0.0)
@@ -178,7 +210,7 @@ def assign_roles(router: RoutingProvider, participants: list[LegParticipant]) ->
             _added, d_owner, pos = best
             manifest = manifests.get(d_owner, [])
             trial = manifest[:pos] + [p.trip] + manifest[pos:]
-            sched = feasible_schedule(router, by_owner[d_owner].trip, trial)
+            sched = feas(router, by_owner[d_owner].trip, trial)
             assert sched is not None  # `best` was only ever set from a feasible trial
             manifests[d_owner] = trial
             current_detour[d_owner] = sched.detour_minutes
@@ -191,7 +223,7 @@ def assign_roles(router: RoutingProvider, participants: list[LegParticipant]) ->
             unmatched.append(p.owner)
 
     cars = [
-        LegCar(driver_owner=d_owner, carpool=_build_carpool(router, by_owner[d_owner].trip, riders))
+        LegCar(driver_owner=d_owner, carpool=_build_carpool(router, by_owner[d_owner].trip, riders, mode))
         for d_owner, riders in manifests.items()
     ]
     cars.sort(key=lambda c: c.driver_owner)  # deterministic output order

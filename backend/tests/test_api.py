@@ -457,6 +457,43 @@ def test_participant_only_joining_outbound_is_absent_from_return_proposal():
     assert c["token"] not in resp["return_leg"]["unmatched_owners"]
 
 
+def test_return_leg_drops_riders_at_their_own_different_homes():
+    """Multi-dropoff: two families with genuinely DIFFERENT homes (kilometres
+    apart, far beyond the 150m same-place tolerance) still share ONE car home —
+    each dropped at their own house, with a 'dropoff' stop per rider. The old
+    shared-destination model could never seat them together."""
+    a = client.post("/signup", json={"username": f"drop-a-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        a["token"], two_way=True,
+        participant=_participant(37.7560, -122.4290, out=True, ret=True, two_way=True, can_drive=True, seats=3),
+    )).json()
+    b = client.post("/signup", json={"username": f"drop-b-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": b["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7800, -122.4000, out=True, ret=True, can_drive=False),  # ~3.5 km away
+    })
+
+    resp = client.post(f"/group-events/{ge['id']}/propose", json={"owner": a["token"]}).json()
+    ret = resp["return_leg"]
+    assert len(ret["cars"]) == 1                       # ONE shared car home
+    car = ret["cars"][0]
+    assert car["driver_owner"] == a["token"]
+    member_roles = {m["owner"]: m["seat_role"] for m in car["members"]}
+    assert member_roles[b["token"]] == "rider"
+    assert ret["unmatched_owners"] == []
+
+    cp = car["carpool"]
+    assert cp["leg_mode"] == "dropoff"
+    kinds = [s["kind"] for s in cp["timeline"]]
+    assert kinds == ["depart", "dropoff", "arrive"]    # one rider dropped, driver home last
+    # The stale-view path must rebuild the dropoff car identically.
+    viewed = client.get(
+        f"/group-events/{ge['id']}/assignments", params={"owner": b["token"]}
+    ).json()["return_leg"]["cars"][0]["carpool"]
+    assert viewed is not None and viewed["leg_mode"] == "dropoff"
+    assert [s["kind"] for s in viewed["timeline"]] == ["depart", "dropoff", "arrive"]
+
+
 def test_declining_proposed_driver_role_triggers_reproposal():
     """A declines the driver role they were proposed for — the leg is
     re-proposed immediately, excluding A as a driver candidate this time."""

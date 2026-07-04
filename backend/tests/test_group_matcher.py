@@ -98,3 +98,51 @@ def test_solo_can_drive_participant_gets_an_empty_car():
     assert len(result.cars) == 1
     assert result.cars[0].driver_owner == "alone"
     assert result.cars[0].carpool.riders == []
+
+
+def _return_trip(owner: str, home_lat: float, home_lng: float, home_by=(16, 30), seats=1) -> Trip:
+    """A RETURN-leg synthetic trip: boards at SCHOOL in a shared window, must
+    be at their OWN home by `home_by` — the shape _leg_participants builds."""
+    return Trip(
+        id=owner, family=owner, role=Role.RIDER,
+        origin=SCHOOL, destination=Location(lat=home_lat, lng=home_lng, label=f"{owner} home"),
+        pickup=_w(15, 0, 15, 15), arrival=TimeWindow(earliest=_t(15, 0), latest=_t(*home_by)),
+        seats=seats,
+    )
+
+
+def test_dropoff_mode_shares_a_car_across_different_homes():
+    """Return leg: three families, three different homes, one can drive —
+    everyone rides home in ONE car, dropped at their own houses. Impossible
+    under pickup mode (same-destination filter); the whole point of
+    mode="dropoff"."""
+    d = LegParticipant("d", _return_trip("d", 37.7600, -122.4300, seats=3), can_drive=True, prefers_to_drive=False)
+    a = LegParticipant("a", _return_trip("a", 37.7700, -122.4200), can_drive=False, prefers_to_drive=False)
+    b = LegParticipant("b", _return_trip("b", 37.7800, -122.4100), can_drive=False, prefers_to_drive=False)
+
+    result = assign_roles(router, [d, a, b], mode="dropoff")
+
+    assert result.unmatched_owners == []
+    assert len(result.cars) == 1
+    car = result.cars[0]
+    assert car.driver_owner == "d"
+    assert {r.id for r in car.carpool.riders} == {"a", "b"}
+    assert car.carpool.leg_mode == "dropoff"
+    # Timeline shape: depart the event, drop each rider, driver arrives home.
+    kinds = [s.kind for s in car.carpool.timeline]
+    assert kinds == ["depart", "dropoff", "dropoff", "arrive"]
+
+
+def test_dropoff_mode_respects_a_riders_own_home_deadline():
+    """A rider whose home deadline can't survive the detour is left out of
+    the car (driving themselves if able, unmatched otherwise) instead of
+    breaking everyone's schedule."""
+    d = LegParticipant("d", _return_trip("d", 37.7600, -122.4300, seats=3), can_drive=True, prefers_to_drive=False)
+    # Far-away home with an impossible deadline: one minute after boarding opens.
+    x = LegParticipant("x", _return_trip("x", 37.8400, -122.3500, home_by=(15, 1)), can_drive=False, prefers_to_drive=False)
+
+    result = assign_roles(router, [d, x], mode="dropoff")
+
+    assert result.unmatched_owners == ["x"]
+    assert len(result.cars) == 1  # d still drives themselves home
+    assert result.cars[0].carpool.riders == []

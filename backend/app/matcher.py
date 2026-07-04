@@ -211,6 +211,87 @@ def feasible_schedule(
 
 
 # ---------------------------------------------------------------------------
+# STEP 1b: the DROPOFF mirror image (return legs)
+# ---------------------------------------------------------------------------
+# The classic model above is "collect everyone, one shared destination."
+# A RETURN leg is the mirror: everyone boards together at the shared event
+# location, and each rider is dropped at their OWN home. Same interval-
+# intersection math, with the window roles rearranged:
+#
+#   * every pickup window binds at offset 0 (all boarding happens at
+#     departure — there are no en-route pickups),
+#   * each rider's arrival.latest binds at THEIR drop stop's offset,
+#   * the driver's arrival.latest binds at the final stop (their own home).
+#
+# arrival.earliest never binds (being home early is fine — Assumption 2,
+# same early-arrival rule as the outbound model).
+
+
+def passes_cheap_filters_dropoff(rider: Trip, driver: Trip, seats_remaining: int) -> bool:
+    """Fast, routing-free reject test for a dropoff-leg (rider, driver) pair.
+
+    Mirrors `passes_cheap_filters` for the shared-boarding-point model:
+      1. same ORIGIN (everyone boards at the same place — true by construction
+         when legs are built from one event, but kept for engine integrity),
+      2. boarding (pickup) windows overlap — they all leave together, and
+      3. the driver still has room for this rider's whole party.
+
+    Deliberately NO destination/arrival-window requirement between rider and
+    driver: different homes is the entire point of this mode.
+    """
+    return (
+        same_destination(rider.origin, driver.origin)
+        and rider.pickup.overlaps(driver.pickup)
+        and seats_remaining >= rider.seats
+    )
+
+
+def feasible_dropoff_schedule(
+    router: RoutingProvider,
+    driver: Trip,
+    riders_in_order: list[Trip],
+) -> FeasibleSchedule | None:
+    """Is there a departure time from the shared boarding point that gets every
+    rider home inside their own window (and the driver inside theirs)?
+
+    The route is fixed as: shared origin -> each rider's destination (in the
+    given drop order) -> the driver's own destination.
+    """
+    stops: list[Location] = [driver.origin]
+    stops += [r.destination for r in riders_in_order]
+    stops.append(driver.destination)
+
+    offsets: list[float] = [0.0]
+    for i in range(len(stops) - 1):
+        leg = router.duration_minutes(stops[i], stops[i + 1])
+        offsets.append(offsets[-1] + leg)
+    offset_to_dest = offsets[-1]
+
+    # Everyone boards at departure: intersect all pickup windows at offset 0.
+    lo = driver.pickup.earliest
+    hi = driver.pickup.latest
+    for rider in riders_in_order:
+        lo, hi = max(lo, rider.pickup.earliest), min(hi, rider.pickup.latest)
+
+    # Each rider must be home by their own arrival.latest, measured at THEIR
+    # drop stop; the driver's own deadline binds at the final stop.
+    for idx, rider in enumerate(riders_in_order, start=1):  # stops[1..n]
+        hi = min(hi, rider.arrival.latest - timedelta(minutes=offsets[idx]))
+    hi = min(hi, driver.arrival.latest - timedelta(minutes=offset_to_dest))
+
+    if lo > hi:
+        return None
+
+    direct = router.duration_minutes(driver.origin, driver.destination)
+    return FeasibleSchedule(
+        earliest_departure=lo,
+        latest_departure=hi,
+        detour_minutes=offset_to_dest - direct,
+        arrival_if_earliest=lo + timedelta(minutes=offset_to_dest),
+    )
+
+
+# ---------------------------------------------------------------------------
 # STEP 2: the greedy assignment loop
 # ---------------------------------------------------------------------------
 # With the cheap filters and feasibility check in hand, the loop itself is
@@ -265,18 +346,22 @@ def _can_share(rider: Trip, manifest: list[Trip]) -> bool:
 
 
 def _feasible_candidate_count(
-    router: RoutingProvider, rider: Trip, drivers: list[Trip]
+    router: RoutingProvider, rider: Trip, drivers: list[Trip], mode: str = "pickup"
 ) -> int:
     """How many EMPTY drivers could feasibly carry this rider alone.
 
     Used only to order riders (most-constrained-first). Cheap filter then the
-    real feasibility check, each driver considered as an empty car.
+    real feasibility check, each driver considered as an empty car. `mode`
+    picks the leg model ('pickup' or 'dropoff'); the default keeps `match()`
+    and every legacy caller untouched.
     """
+    cheap = passes_cheap_filters if mode == "pickup" else passes_cheap_filters_dropoff
+    feas = feasible_schedule if mode == "pickup" else feasible_dropoff_schedule
     count = 0
     for driver in drivers:
-        if not passes_cheap_filters(rider, driver, driver.seats):
+        if not cheap(rider, driver, driver.seats):
             continue
-        if feasible_schedule(router, driver, [rider]) is not None:
+        if feas(router, driver, [rider]) is not None:
             count += 1
     return count
 
@@ -400,6 +485,43 @@ def build_timeline(
         prev = rider.origin
     clock = clock + timedelta(minutes=router.duration_minutes(prev, driver.destination))
     dest = driver.destination.label or "destination"
+    timeline.append(
+        StopTime(kind="arrive", label=f"Arrive {dest}", time=clock, time_latest=clock + grace)
+    )
+    return timeline
+
+
+def build_dropoff_timeline(
+    router: RoutingProvider,
+    driver: Trip,
+    riders_in_order: list[Trip],
+    departure: datetime,
+) -> list[StopTime]:
+    """Concrete ETAs along a DROPOFF leg: shared origin -> each rider's own
+    destination -> the driver's destination. Mirrors `build_timeline` with
+    per-rider drop stops instead of per-rider pickups.
+    """
+    origin = driver.origin.label or "the event"
+    timeline = [
+        StopTime(kind="depart", label=f"{driver.family} departs {origin}", time=departure)
+    ]
+    clock = departure
+    grace = timedelta(minutes=0)  # each drop takes a couple of minutes too
+    prev = driver.origin
+    for rider in riders_in_order:
+        clock = clock + timedelta(minutes=router.duration_minutes(prev, rider.destination))
+        grace = grace + timedelta(minutes=GRACE_MINUTES_PER_PICKUP)
+        timeline.append(
+            StopTime(
+                kind="dropoff",
+                label=f"Drop off {rider.family}",
+                time=clock,
+                time_latest=clock + grace,
+            )
+        )
+        prev = rider.destination
+    clock = clock + timedelta(minutes=router.duration_minutes(prev, driver.destination))
+    dest = driver.destination.label or "home"
     timeline.append(
         StopTime(kind="arrive", label=f"Arrive {dest}", time=clock, time_latest=clock + grace)
     )

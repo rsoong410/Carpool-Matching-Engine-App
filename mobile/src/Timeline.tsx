@@ -15,7 +15,7 @@ import { StopTime } from './types';
 const YOU_COLOR = carpoolColor(0);
 
 const stopIcon = (k: StopTime['kind']) =>
-  k === 'depart' ? ICON_DRIVER : k === 'pickup' ? ICON_RIDER : ICON_DEST;
+  k === 'depart' ? ICON_DRIVER : k === 'pickup' || k === 'dropoff' ? ICON_RIDER : ICON_DEST;
 
 export function Timeline({
   timeline,

@@ -12,7 +12,22 @@ import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-nati
 
 import { CarpoolMap } from './CarpoolMap';
 import { Timeline } from './Timeline';
-import { ProposedCar, ProposedLeg } from './types';
+import { Carpool, ProposedCar, ProposedLeg } from './types';
+
+/** CarpoolMap plots each person at their `origin` and threads its straight-
+ * line fallback through rider origins — correct for pickup legs. On a
+ * DROPOFF leg (ride home) every rider's origin is the event itself, so pins
+ * would stack there and homes would vanish. Swap each rider's origin and
+ * destination for display only: the interesting point on a dropoff leg is
+ * where they get out. Route geometry (when present) is server-computed and
+ * already correct either way. */
+function displayCarpool(cp: Carpool): Carpool {
+  if (cp.leg_mode !== 'dropoff') return cp;
+  return {
+    ...cp,
+    riders: cp.riders.map((r) => ({ ...r, origin: r.destination, destination: r.origin })),
+  };
+}
 
 function CarCard({
   car,
@@ -43,27 +58,30 @@ function CarCard({
           {m.response === 'accepted' ? ' · ✓ accepted' : m.response === 'declined' ? ' · declined' : ' · pending'}
         </Text>
       ))}
-      {car.carpool && (
-        <>
-          {car.carpool.estimated_arrival && (
-            <Text style={styles.eta}>
-              ETA {car.carpool.estimated_arrival.slice(11, 16)}
-              {car.carpool.total_detour_minutes != null ? ` · +${Math.round(car.carpool.total_detour_minutes)} min detour` : ''}
-            </Text>
-          )}
-          <View style={styles.map}>
-            <CarpoolMap
-              trips={[car.carpool.driver, ...car.carpool.riders]}
-              carpools={[car.carpool]}
-              meId={meId}
-              selectedId={null}
-              onSelect={() => {}}
-              height={160}
-            />
-          </View>
-          <Timeline timeline={car.carpool.timeline} />
-        </>
-      )}
+      {car.carpool && (() => {
+        const cp = displayCarpool(car.carpool);
+        return (
+          <>
+            {cp.estimated_arrival && (
+              <Text style={styles.eta}>
+                ETA {cp.estimated_arrival.slice(11, 16)}
+                {cp.total_detour_minutes != null ? ` · +${Math.round(cp.total_detour_minutes)} min detour` : ''}
+              </Text>
+            )}
+            <View style={styles.map}>
+              <CarpoolMap
+                trips={[cp.driver, ...cp.riders]}
+                carpools={[cp]}
+                meId={meId}
+                selectedId={null}
+                onSelect={() => {}}
+                height={160}
+              />
+            </View>
+            <Timeline timeline={cp.timeline} />
+          </>
+        );
+      })()}
       {mine && mine.response === 'pending' && (
         <View style={styles.respondRow}>
           <Pressable onPress={() => onRespond('decline')} disabled={busy} style={[styles.btn, styles.declineBtn]}>
