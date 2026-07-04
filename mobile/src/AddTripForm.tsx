@@ -180,7 +180,6 @@ export interface EventPrefill {
   days: number[];
   pickupE: string; pickupEAP: Meridiem; pickupL: string; pickupLAP: Meridiem;
   arriveE: string; arriveEAP: Meridiem; arriveL: string; arriveLAP: Meridiem;
-  isPrivate: boolean;
   // The invite code being redeemed — lets the Confirm screen fetch the REAL
   // combined route with this driver (see previewInviteRoute) once the
   // redeemer's picked their home, instead of a generic solo-commute preview.
@@ -192,7 +191,7 @@ export interface EventPrefill {
  * that actually matches, instead of guessing which of the rider's existing
  * events applies. */
 export function prefillFromDriverTrip(
-  trip: Trip, days: number[], isPrivate: boolean, driverUsername: string | null, code: string,
+  trip: Trip, days: number[], driverUsername: string | null, code: string,
 ): EventPrefill {
   const pe = isoToTimeParts(trip.pickup.earliest);
   const pl = isoToTimeParts(trip.pickup.latest);
@@ -215,7 +214,6 @@ export function prefillFromDriverTrip(
     days,
     pickupE: pe.hhmm, pickupEAP: pe.ap, pickupL: pl.hhmm, pickupLAP: pl.ap,
     arriveE: ae.hhmm, arriveEAP: ae.ap, arriveL: al.hhmm, arriveLAP: al.ap,
-    isPrivate,
     code,
   };
 }
@@ -236,7 +234,6 @@ export interface EditInit {
   arriveE: string; arriveEAP: Meridiem; arriveL: string; arriveLAP: Meridiem;
   seats: number;
   shareOk: boolean;
-  isPrivate: boolean;
 }
 
 /** Build an `EditInit` from one of the account's own saved events. */
@@ -266,7 +263,6 @@ export function editInitFromEvent(event: EventOut): EditInit {
     arriveE: ae.hhmm, arriveEAP: ae.ap, arriveL: al.hhmm, arriveLAP: al.ap,
     seats: t.seats,
     shareOk: t.share_ok ?? true,
-    isPrivate: event.is_private,
   };
 }
 
@@ -483,8 +479,8 @@ export function AddTripForm({
   driverReady?: boolean;
   onTogglePlacing: () => void;
   onPickLocation: (lat: number, lng: number, label?: string) => void;
-  onAdd: (trip: Trip, days: Recurrence, isPrivate: boolean) => Promise<string | null>;
-  onUpdate?: (eventId: string, trip: Trip, days: Recurrence, isPrivate: boolean) => Promise<string | null>;
+  onAdd: (trip: Trip, days: Recurrence) => Promise<string | null>;
+  onUpdate?: (eventId: string, trip: Trip, days: Recurrence) => Promise<string | null>;
   onClose: () => void;
 }) {
   const locked = !!prefill;
@@ -504,7 +500,6 @@ export function AddTripForm({
   const [title, setTitle] = useState(editing?.title ?? '');
   const [seats, setSeats] = useState(editing?.seats ?? 1);
   const [shareOk, setShareOk] = useState(editing?.shareOk ?? true); // rider: OK to share the car
-  const [isPrivate, setIsPrivate] = useState(prefill?.isPrivate ?? editing?.isPrivate ?? false); // hide from candidate matching
   const [dest, setDest] = useState<Location | null>(prefill?.destination ?? editing?.destination ?? null);
   const [dateStr, setDateStr] = useState(prefill?.dateStr ?? editing?.dateStr ?? todayDateUS()); // the event's actual calendar date
   const [showCalendar, setShowCalendar] = useState(false);
@@ -888,8 +883,8 @@ export function AddTripForm({
     setSubmitting(true);
     setError(null);
     const err = isEditing && onUpdate
-      ? await onUpdate(editing.eventId, trip, days, isPrivate)
-      : await onAdd(trip, days, isPrivate);
+      ? await onUpdate(editing.eventId, trip, days)
+      : await onAdd(trip, days);
     setSubmitting(false);
     if (err) {
       setError(err);
@@ -937,9 +932,6 @@ export function AddTripForm({
             <Text style={styles.lockedSummaryLine}>
               {seatsLabel}: {seats}
               {role === 'rider' ? ` · Share car: ${shareOk ? 'Yes' : 'No — private ride'}` : ''}
-            </Text>
-            <Text style={styles.lockedSummaryLine}>
-              {isPrivate ? '🔒 Private — invite only' : '🌐 Public — discoverable by anyone'}
             </Text>
           </View>
 
@@ -1333,44 +1325,6 @@ export function AddTripForm({
           </Pressable>
         </View>
 
-        {/* Visibility — tap either side to switch, like the role picker above.
-            Locked (redeeming a code) to whatever the driver's own event is:
-            joining a private driver's ride as a "public, discoverable" rider
-            event makes no sense, since you're already locked into that one
-            driver via the code. */}
-        <Text style={styles.label}>Visibility</Text>
-        {locked ? (
-          <View style={[styles.visibilityBtn, isPrivate ? styles.visibilityBtnOnPrivate : styles.visibilityBtnOnPublic, { flex: undefined }]}>
-            <Text style={[styles.visibilityTitle, styles.visibilityTitleOn]}>
-              {isPrivate ? '🔒 Private' : '🌐 Public'}
-            </Text>
-            <Text style={[styles.visibilityBody, styles.visibilityBodyOn]}>
-              Matches {prefill?.driverUsername ?? 'the driver'}'s own visibility — not editable here
-            </Text>
-          </View>
-        ) : (
-          <View style={styles.visibilityRow}>
-            <Pressable
-              onPress={() => setIsPrivate(false)}
-              style={[styles.visibilityBtn, !isPrivate && styles.visibilityBtnOnPublic]}
-            >
-              <Text style={[styles.visibilityTitle, !isPrivate && styles.visibilityTitleOn]}>🌐 Public</Text>
-              <Text style={[styles.visibilityBody, !isPrivate && styles.visibilityBodyOn]}>
-                Anyone heading the same way can find this
-              </Text>
-            </Pressable>
-            <Pressable
-              onPress={() => setIsPrivate(true)}
-              style={[styles.visibilityBtn, isPrivate && styles.visibilityBtnOnPrivate]}
-            >
-              <Text style={[styles.visibilityTitle, isPrivate && styles.visibilityTitleOn]}>🔒 Private</Text>
-              <Text style={[styles.visibilityBody, isPrivate && styles.visibilityBodyOn]}>
-                Hidden from candidate matching — share your invite code instead
-              </Text>
-            </Pressable>
-          </View>
-        )}
-
         {/* Sharing preference (riders only) */}
         {role === 'rider' && (
           <Pressable onPress={() => setShareOk((v) => !v)} style={styles.checkRow}>
@@ -1438,18 +1392,6 @@ const styles = StyleSheet.create({
   // generic message at the bottom the user has to go hunting from.
   fieldInvalid: { borderColor: '#dc2626', borderWidth: 1.5 },
   roleNotReadyText: { color: '#b91c1c', fontSize: 12, marginTop: 6 },
-
-  visibilityRow: { flexDirection: 'row', gap: 8 },
-  visibilityBtn: {
-    flex: 1, padding: 10, borderRadius: 10, borderWidth: 1, borderColor: '#d1d5db',
-    backgroundColor: '#fff',
-  },
-  visibilityBtnOnPublic: { backgroundColor: '#eff6ff', borderColor: '#3B6FF0' },
-  visibilityBtnOnPrivate: { backgroundColor: '#f5f3ff', borderColor: '#7c3aed' },
-  visibilityTitle: { fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#475569' },
-  visibilityTitleOn: { color: '#111' },
-  visibilityBody: { fontSize: 11, color: '#94a3b8', marginTop: 3 },
-  visibilityBodyOn: { color: '#475569' },
 
   lockedSummary: {
     backgroundColor: '#eef2ff', borderRadius: 14, padding: 18,

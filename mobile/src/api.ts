@@ -19,14 +19,12 @@ import {
   DoneConfirmation,
   EditNotice,
   EventOut,
-  FindMatchResponse,
   Friend,
   Group,
   GroupEvent,
   InvitePreview,
   InviteRoutePreview,
   Location,
-  MatchResponse,
   Message,
   MultiPreview,
   ParticipantIn,
@@ -57,35 +55,6 @@ export async function geocode(q: string): Promise<GeocodeResult[]> {
   if (!res.ok) return [];
   const body = (await res.json()) as { results: GeocodeResult[] };
   return body.results;
-}
-
-/** POST the pool of trips to /match and return the carpools + leftovers. */
-export async function matchTrips(trips: Trip[]): Promise<MatchResponse> {
-  const res = await fetch(`${BASE_URL}/match`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ trips }),
-  });
-  if (!res.ok) {
-    // Surface the server's validation detail when it complains (e.g. 422).
-    const detail = await res.text();
-    throw new Error(`Match request failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as MatchResponse;
-}
-
-/** Post MY trip and get back my carpool (if any) + others heading my way. */
-export async function findMatch(trip: Trip): Promise<FindMatchResponse> {
-  const res = await fetch(`${BASE_URL}/find-match`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ trip }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Find match failed (${res.status}): ${detail}`);
-  }
-  return (await res.json()) as FindMatchResponse;
 }
 
 // --- accounts --------------------------------------------------------------
@@ -350,12 +319,11 @@ export async function createEvent(
   owner: string,
   trip: Trip,
   days: number[],
-  isPrivate: boolean = false,
 ): Promise<EventOut> {
   const res = await fetch(`${BASE_URL}/events`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, days, trip, is_private: isPrivate }),
+    body: JSON.stringify({ owner, days, trip }),
   });
   if (!res.ok) {
     const detail = await res.text();
@@ -370,12 +338,11 @@ export async function updateEvent(
   eventId: string,
   trip: Trip,
   days: number[],
-  isPrivate: boolean = false,
 ): Promise<EventOut> {
   const res = await fetch(`${BASE_URL}/events/${eventId}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ owner, days, trip, is_private: isPrivate }),
+    body: JSON.stringify({ owner, days, trip }),
   });
   if (!res.ok) {
     const detail = await res.text();
@@ -385,8 +352,8 @@ export async function updateEvent(
 }
 
 /** Look up what a driver's code is FOR, without redeeming it — used to
- * prefill destination/time/recurrence/visibility on a new rider event so it
- * actually matches the driver's trip. */
+ * prefill destination/time/recurrence on a new rider event so it actually
+ * matches the driver's trip. */
 export async function previewInvite(code: string, owner: string): Promise<InvitePreview> {
   const res = await fetch(
     `${BASE_URL}/invite/preview?code=${encodeURIComponent(code)}&owner=${encodeURIComponent(owner)}`
@@ -513,31 +480,6 @@ export async function incomingRequests(
   return body.requests;
 }
 
-export interface CandidatesResult {
-  candidates: CandidateDriver[];
-}
-
-/** Drivers this rider event could ask, cheapest detour first. */
-export async function getCandidates(owner: string, eventId: string): Promise<CandidatesResult> {
-  const res = await fetch(
-    `${BASE_URL}/events/${eventId}/candidates?owner=${encodeURIComponent(owner)}`,
-  );
-  if (!res.ok) throw new Error(`Loading drivers failed (${res.status})`);
-  return (await res.json()) as CandidatesResult;
-}
-
-/** Riders a driver could invite (mirror of getCandidates, from the driver side). */
-export async function getRiderCandidates(
-  owner: string,
-  driverEventId: string,
-): Promise<CandidatesResult> {
-  const res = await fetch(
-    `${BASE_URL}/events/${driverEventId}/rider-candidates?owner=${encodeURIComponent(owner)}`,
-  );
-  if (!res.ok) throw new Error(`Loading riders failed (${res.status})`);
-  return (await res.json()) as CandidatesResult;
-}
-
 /** The would-be carpool for ONE chosen pair, WITH real road geometry for the map.
  * (Candidate lists omit geometry; the confirm step fetches it for just the pick.) */
 export async function getPreviewRoute(
@@ -627,31 +569,6 @@ export async function postLocation(
   if (!res.ok) {
     const detail = await res.text();
     throw new Error(`Sharing location failed (${res.status}): ${detail}`);
-  }
-}
-
-/** Send a request (rider→driver) or invitation (driver→rider) with an optional note. */
-export async function sendRequest(
-  owner: string,
-  riderEventId: string,
-  driverEventId: string,
-  message?: string,
-  initiatedBy: 'rider' | 'driver' = 'rider',
-): Promise<void> {
-  const res = await fetch(`${BASE_URL}/requests`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      owner,
-      rider_event_id: riderEventId,
-      driver_event_id: driverEventId,
-      message: message || null,
-      initiated_by: initiatedBy,
-    }),
-  });
-  if (!res.ok) {
-    const detail = await res.text();
-    throw new Error(`Sending request failed (${res.status}): ${detail}`);
   }
 }
 

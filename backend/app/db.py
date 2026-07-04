@@ -91,10 +91,11 @@ def init_db() -> None:
                    trip_json TEXT NOT NULL    -- the Trip, serialized
                )"""
         )
-        # Migration: private events. A private event is excluded from everyone
-        # else's candidate matching (/candidates, /rider-candidates, "others
-        # heading your way") — the only way in is the owner's shareable
-        # `invite_code`, redeemed via POST /invite/redeem.
+        # Migration: `is_private` — historical column from when events could be
+        # publicly browsed. Every event is private now (the only way in is the
+        # owner's shareable `invite_code`, redeemed via POST /invite/redeem),
+        # so this column is kept only to avoid a destructive migration and is
+        # no longer read as a real toggle.
         ecols = {r["name"] for r in conn.execute("PRAGMA table_info(events)").fetchall()}
         if "is_private" not in ecols:
             conn.execute("ALTER TABLE events ADD COLUMN is_private INTEGER NOT NULL DEFAULT 0")

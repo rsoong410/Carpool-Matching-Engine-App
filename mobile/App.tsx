@@ -44,7 +44,6 @@ import {
   dismissDoneNotice,
   dismissEditNotice,
   dismissRequest,
-  getCandidates,
   getChats,
   getDoneConfirmations,
   getEditNotices,
@@ -53,7 +52,6 @@ import {
   getProfile,
   getPreviewRoute,
   getRequestDetail,
-  getRiderCandidates,
   incomingRequests,
   inviteFriend,
   leaveGroupEvent,
@@ -73,7 +71,6 @@ import {
   reorderPickups,
   respondRequest,
   sendChatMessage,
-  sendRequest,
   updateEvent,
 } from './src/api';
 import { CalendarTab } from './src/CalendarTab';
@@ -102,7 +99,6 @@ import {
   windowStr,
 } from './src/theme';
 import {
-  CandidateDriver,
   Carpool,
   ChatSummary,
   ContactOut,
@@ -428,7 +424,6 @@ function EventRow({
   changed,
   onSelect,
   onDetails,
-  onChooseDriver,
   onRemove,
 }: {
   event: EventOut;
@@ -436,7 +431,6 @@ function EventRow({
   changed: number;
   onSelect: () => void;
   onDetails: () => void;
-  onChooseDriver: () => void;
   onRemove: () => void;
 }) {
   const { trip, days } = event;
@@ -457,11 +451,6 @@ function EventRow({
   // as "the match vanished" once you later cancelled on someone, even though
   // nothing about THIS count was tied to that action. Always accurate: anyone
   // still heading your way you're not already carpooling with, full stop.
-  const stillLooking = isDriverRow || event.request_status !== 'accepted';
-  // A private event is only reachable via its invite code — candidate
-  // matching never sees it either way — so a "match" count here would just
-  // advertise people you can't actually be auto-matched with.
-  const matchCount = stillLooking && !event.is_private ? event.others_to_destination.length : 0;
   const confirmedRiderNames = isDriverRow ? event.your_carpool?.riders.map((r) => r.family) ?? [] : [];
   // Pending invites this event still owes a decision: a rider's incoming ride
   // offers, or a driver's outstanding invites waiting on a reply — surfaced
@@ -488,7 +477,7 @@ function EventRow({
             {trip.role === 'driver' ? ICON_DRIVER : ICON_RIDER} {tripTitle(trip)}
           </Text>
           <Text style={styles.eventSub} numberOfLines={1}>
-            {event.is_private ? '🔒' : '🌐'} {recurrenceLabel(days)}
+            {recurrenceLabel(days)}
           </Text>
           <Text style={styles.eventSub} numberOfLines={1}>{leaveLabel} {leaveLine}</Text>
           <Text style={styles.eventSub} numberOfLines={1}>{arriveLabel} {arriveLine}</Text>
@@ -528,13 +517,15 @@ function EventRow({
           ) : null
         ) : !event.request_status || event.request_status === 'declined' ? (
           <Pressable
-            onPress={onChooseDriver}
+            onPress={onDetails}
             onHoverIn={() => setActionHovered(true)}
             onHoverOut={() => setActionHovered(false)}
             style={[styles.rowActionBox, actionHovered && styles.rowActionBoxHover]}
           >
             <Text style={styles.rowActionLine}>
-              {event.request_status === 'declined' ? 'Declined — find another driver ›' : 'Find a driver ›'}
+              {event.request_status === 'declined'
+                ? 'Declined — ask your driver for a new invite code ›'
+                : 'Waiting for a driver’s invite code ›'}
             </Text>
           </Pressable>
         ) : (
@@ -574,13 +565,6 @@ function EventRow({
             return (
               <Text style={styles.inviteBadge}>
                 📨 {event.invite_count} ride offer{event.invite_count === 1 ? '' : 's'} — tap for details
-              </Text>
-            );
-          }
-          if (matchCount > 0) {
-            return (
-              <Text style={styles.newMatchBadge}>
-                👥 {matchCount} {isDriverRow ? 'rider' : 'driver'} match{matchCount === 1 ? '' : 'es'} — tap for details
               </Text>
             );
           }
@@ -1338,233 +1322,6 @@ function RateDriver({
   );
 }
 
-/** Rider's "choose a driver" sheet. Picking a driver opens a confirm step where
- *  the rider can attach a note before the request is sent. */
-function DriverPicker({
-  event,
-  owner,
-  mode,
-  candidates,
-  loading,
-  sendingTo,
-  message,
-  onMessage,
-  onSend,
-  onClose,
-  viewerHome = null,
-  myPhoto = null,
-  myAvatar = null,
-}: {
-  event: EventOut | null;
-  owner: string | null;
-  mode: 'choose' | 'invite';
-  candidates: CandidateDriver[];
-  loading: boolean;
-  sendingTo: string | null;
-  message: string;
-  onMessage: (s: string) => void;
-  onSend: (targetEventId: string) => void;
-  onClose: () => void;
-  viewerHome?: { lat: number; lng: number; label?: string } | null;
-  myPhoto?: string | null;
-  myAvatar?: string | null;
-}) {
-  const [confirm, setConfirm] = useState<CandidateDriver | null>(null);
-  // The chosen route enriched with real road geometry (fetched on confirm).
-  const [routeCp, setRouteCp] = useState<Carpool | null>(null);
-  const [routeState, setRouteState] = useState<'loading' | 'ready' | 'error'>('loading');
-  const [viewing, setViewing] = useState<CandidateDriver | null>(null);
-  useEffect(() => { if (!event) setConfirm(null); }, [event]);
-
-  const invite = mode === 'invite';
-
-  // When a candidate is picked, fetch the same preview WITH road geometry so the
-  // mini-map draws the actual route instead of straight lines. In invite mode the
-  // candidate's id holds the RIDER event; the driver side is this event. We hold
-  // the map back until this resolves so the user never sees a straight-line draft.
-  useEffect(() => {
-    setRouteCp(null);
-    setRouteState('loading');
-    if (!confirm || !event || !owner) return;
-    const riderEventId = invite ? confirm.driver_event_id : event.id;
-    const driverEventId = invite ? event.id : confirm.driver_event_id;
-    let alive = true;
-    getPreviewRoute(owner, riderEventId, driverEventId)
-      .then((c) => {
-        if (!alive) return;
-        setRouteCp(c.preview_carpool ?? null);
-        setRouteState(c.preview_carpool?.route_geometry?.length ? 'ready' : 'error');
-      })
-      .catch(() => { if (alive) setRouteState('error'); });
-    return () => { alive = false; };
-  }, [confirm, event, owner, invite]);
-
-  if (!event) return null;
-
-  const personIcon = invite ? ICON_RIDER : ICON_DRIVER;
-  const listTitle = invite ? 'Find riders to invite' : 'Find a driver';
-  // Tapping a row doesn't send anything yet — it opens the confirm step
-  // (route preview, contact card, optional note) where "Send invitation"/
-  // "Send request" is the actual send action. "Invite"/"Request" on the row
-  // itself read as if tapping it already did something.
-  const rowActionVerb = 'View more';
-  const close = () => { setConfirm(null); onClose(); };
-
-  return (
-    <Modal visible animationType="slide" transparent onRequestClose={close}>
-      <View style={styles.modalBackdrop}>
-        <Pressable style={{ flex: 1 }} onPress={close} />
-        <View style={styles.modalSheet}>
-          <View style={styles.handleRow}>
-            <Text style={styles.modalTitle} numberOfLines={1}>
-              {confirm ? (invite ? 'Send invitation' : 'Send request') : listTitle}
-            </Text>
-            <Pressable onPress={confirm ? () => setConfirm(null) : close} hitSlop={10}>
-              <Text style={styles.close}>{confirm ? 'Back' : 'Close'}</Text>
-            </Pressable>
-          </View>
-
-          {confirm ? (() => {
-            const confirmPhotos: Record<string, string | undefined> = {
-              ...Object.fromEntries(confirm.contacts.filter((c) => c.photo_base64).map((c) => [c.id, c.photo_base64 as string])),
-              ...(confirm.contact?.photo_base64 ? { [confirm.driver_event_id]: confirm.contact.photo_base64 } : {}),
-              ...(myPhoto ? { [event.trip.id]: myPhoto } : {}),
-            };
-            const confirmAvatars: Record<string, string | undefined> = {
-              ...Object.fromEntries(confirm.contacts.filter((c) => c.avatar_emoji).map((c) => [c.id, c.avatar_emoji as string])),
-              ...(confirm.contact?.avatar_emoji ? { [confirm.driver_event_id]: confirm.contact.avatar_emoji } : {}),
-              ...(myAvatar ? { [event.trip.id]: myAvatar } : {}),
-            };
-            return (
-            <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
-              {/* Same compact-card language as Confirm/invite-preview
-                  screens — plain name, no avatar/role icon clutter here
-                  (the map below already shows who's who). */}
-              <View style={styles.tripSummaryCard}>
-                <Pressable onPress={() => setViewing(confirm)}>
-                  <Text style={styles.tripSummaryTitle}>
-                    {fullName(confirm.contact ?? { first_name: null, last_name: null }) ?? confirm.driver_username ?? 'Person'} ›
-                  </Text>
-                </Pressable>
-                <Text style={styles.tripSummaryLine}>
-                  {confirm.added_minutes != null ? `+${Math.round(confirm.added_minutes)} min detour` : ''}
-                  {confirm.preview_carpool?.estimated_arrival
-                    ? ` · ETA ${hhmm(confirm.preview_carpool.estimated_arrival)}`
-                    : ''}
-                </Text>
-              </View>
-              {confirm.preview_carpool && (
-                <>
-                  <Text style={styles.sectionTitle}>
-                    {invite ? 'Route if they accept your invite' : 'Your route if they accept'}
-                  </Text>
-                  {routeState === 'loading' ? (
-                    <View style={[styles.previewMap, styles.previewLoading]}>
-                      <ActivityIndicator />
-                      <Text style={styles.previewHint}>Drawing route…</Text>
-                    </View>
-                  ) : (
-                    <>
-                      <View style={styles.previewMap}>
-                        <CarpoolMap
-                          trips={[
-                            (routeCp ?? confirm.preview_carpool).driver,
-                            ...(routeCp ?? confirm.preview_carpool).riders,
-                          ]}
-                          carpools={[routeCp ?? confirm.preview_carpool]}
-                          meId={event.trip.id}
-                          selectedId={null}
-                          onSelect={() => {}}
-                          photosById={confirmPhotos}
-                          avatarsById={confirmAvatars}
-                          height={200}
-                        />
-                      </View>
-                      {routeState === 'error' && (
-                        <Text style={styles.previewHint}>
-                          Showing a straight-line estimate (road routing unavailable —
-                          is the backend restarted and online?).
-                        </Text>
-                      )}
-                    </>
-                  )}
-                  <Timeline timeline={confirm.preview_carpool.timeline} />
-                </>
-              )}
-              <Text style={[styles.sectionTitle, { marginTop: 12 }]}>Add a note (optional)</Text>
-              <TextInput
-                style={styles.msgInput}
-                placeholder={`Message to ${confirm.driver_username ?? 'them'}…`}
-                value={message}
-                onChangeText={onMessage}
-                multiline
-              />
-              <Pressable
-                onPress={() => onSend(confirm.driver_event_id)}
-                disabled={sendingTo !== null}
-                style={[styles.addBtnLike, sendingTo !== null && { opacity: 0.5 }]}
-              >
-                <Text style={styles.buttonText}>
-                  {sendingTo === confirm.driver_event_id ? 'Sending…' : (invite ? 'Send invitation' : 'Send request')}
-                </Text>
-              </Pressable>
-            </ScrollView>
-            );
-          })() : (
-            <>
-              <Text style={styles.pickerSub}>
-                To {event.trip.destination.label} · {invite ? 'riders' : 'drivers'} going your way, least detour first.
-              </Text>
-              <ScrollView contentContainerStyle={{ paddingBottom: 24 }}>
-                {loading ? (
-                  <ActivityIndicator style={{ marginTop: 20 }} />
-                ) : candidates.length === 0 ? (
-                  <Text style={styles.pickerEmpty}>
-                    No {invite ? 'riders' : 'drivers'} are heading your way yet. Check back later.
-                  </Text>
-                ) : (
-                  candidates.map((c) => {
-                    const cp = c.preview_carpool;
-                    const rating = !invite && c.contact ? ratingLine(c.contact) : null;
-                    return (
-                      <View key={c.driver_event_id} style={styles.candRow}>
-                        <Pressable style={{ flex: 1 }} onPress={() => setViewing(c)}>
-                          <Text style={styles.candName} numberOfLines={1}>
-                            {personIcon} {c.driver_username ?? 'Person'}
-                          </Text>
-                          <Text style={styles.candMeta} numberOfLines={1}>
-                            {c.added_minutes != null ? `+${Math.round(c.added_minutes)} min detour` : ''}
-                            {cp?.estimated_arrival ? ` · ETA ${hhmm(cp.estimated_arrival)}` : ''}
-                            {cp && cp.riders.length > 1 ? ` · ${cp.riders.length - 1} other rider` : ''}
-                            {rating ? ` · ${rating}` : ''}
-                          </Text>
-                        </Pressable>
-                        <Pressable
-                          onPress={() => { onMessage(''); setConfirm(c); }}
-                          style={[styles.reqBtn, styles.reqAccept]}
-                        >
-                          <Text style={styles.reqAcceptText}>{rowActionVerb}</Text>
-                        </Pressable>
-                      </View>
-                    );
-                  })
-                )}
-              </ScrollView>
-            </>
-          )}
-        </View>
-      </View>
-      <ProfileViewModal
-        contact={viewing?.contact ?? null}
-        displayName={viewing?.driver_username ?? null}
-        isDriver={!invite}
-        viewerHome={viewerHome}
-        onClose={() => setViewing(null)}
-      />
-    </Modal>
-  );
-}
-
 /** Either a rider's own accepted ride, or (driver side) one specific accepted
  * rider — both back out the same way now: cancel an accepted request, with
  * an optional note to the other party. */
@@ -1749,7 +1506,7 @@ function RedeemInviteModal({
                   <Text style={styles.invitePreviewTitle} numberOfLines={1}>{preview.trip.title}</Text>
                 )}
                 <Text style={styles.invitePreviewLine}>
-                  {ICON_DRIVER} {preview.driver_username ?? 'A driver'} · {preview.is_private ? '🔒 Private' : '🌐 Public'}
+                  {ICON_DRIVER} {preview.driver_username ?? 'A driver'}
                 </Text>
                 <Text style={styles.invitePreviewLine}>{ICON_DEST} {preview.trip.destination.label}</Text>
                 {preview.preview_carpool ? (
@@ -1840,13 +1597,11 @@ function DetailModal({
   respondingId,
   onRespond,
   onFocus,
-  onChoose,
   onCancel,
   onCancelAllRiders,
   onCancelRequest,
   onCancelMember,
   onChat,
-  onInvite,
   onEdit,
   onOpenRequest,
   onRefresh,
@@ -1862,14 +1617,12 @@ function DetailModal({
   respondingId: string | null;
   onRespond: (requestId: string, decision: 'accept' | 'decline') => void;
   onFocus: (id: string) => void;
-  onChoose: (event: EventOut) => void;
   onCancel: (event: EventOut) => void;
   // Driver's whole-ride cancel — symmetric to `onCancel`, which is rider-only.
   onCancelAllRiders: (event: EventOut) => void;
   onCancelRequest: (requestId: string) => void;
   onCancelMember: (requestId: string, riderName: string) => void;
   onChat: (counterpartOwner: string, title: string) => void;
-  onInvite: (event: EventOut) => void;
   onEdit: (event: EventOut) => void;
   onOpenRequest: (request: RequestOut) => void; // driver: view a specific pending request's own detail
   onRefresh: () => void; // a reorder or a rating was saved — refresh events
@@ -2036,7 +1789,6 @@ function DetailModal({
                 owner={owner}
                 pendingRequests={pendingRequests.filter((r) => r.driver_event_id === detail.event.id)}
                 onFocus={onFocus}
-                onChoose={() => onChoose(detail.event)}
                 onCancel={() => onCancel(detail.event)}
                 onCancelAllRiders={() => onCancelAllRiders(detail.event)}
                 onCancelRequest={onCancelRequest}
@@ -2044,7 +1796,6 @@ function DetailModal({
                 onChat={onChat}
                 onRefresh={onRefresh}
                 onDone={onClose}
-                onInvite={() => onInvite(detail.event)}
                 onEdit={() => onEdit(detail.event)}
                 onOpenRequest={onOpenRequest}
                 onRespondInvite={onRespond}
@@ -2078,11 +1829,9 @@ function DetailRow({ label, value }: { label: string; value: string }) {
  * "✓ Redeemed by X" line once someone has actually used it. */
 function InviteCodeShare({
   code,
-  isPrivate,
   redeemedBy,
 }: {
   code: string;
-  isPrivate: boolean;
   redeemedBy: string[];
 }) {
   const [copied, setCopied] = useState(false);
@@ -2102,7 +1851,7 @@ function InviteCodeShare({
   }
   return (
     <View style={styles.inviteBox}>
-      <Text style={styles.inviteBoxLabel}>{isPrivate ? '🔒 Private — invite code' : '🌐 Invite code'}</Text>
+      <Text style={styles.inviteBoxLabel}>Invite code</Text>
       <View style={styles.inviteBoxRow}>
         <Text style={styles.inviteBoxCode}>{code}</Text>
         <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -2129,13 +1878,11 @@ function EventDetailBody({
   owner,
   pendingRequests,
   onFocus,
-  onChoose,
   onCancel,
   onCancelAllRiders,
   onCancelRequest,
   onCancelMember,
   onChat,
-  onInvite,
   onEdit,
   onOpenRequest,
   onRespondInvite,
@@ -2151,13 +1898,11 @@ function EventDetailBody({
   owner: string | null;
   pendingRequests: RequestOut[]; // pending requests addressed to THIS driver event
   onFocus: (id: string) => void;
-  onChoose: () => void;
   onCancel: () => void;
   onCancelAllRiders: () => void; // driver: whole-ride cancel, every accepted rider at once
   onCancelRequest: (requestId: string) => void;
   onCancelMember: (requestId: string, riderName: string) => void; // driver: drop ONE accepted rider
   onChat: (counterpartOwner: string, title: string) => void;
-  onInvite: () => void;
   onEdit: () => void;
   onOpenRequest: (request: RequestOut) => void; // driver: view a specific pending request's own detail
   // Decide ANY request touching this event — a rider deciding a driver's
@@ -2203,8 +1948,6 @@ function EventDetailBody({
   // actions that don't actually lead anywhere.
   const seatsFull = isDriver && (cp?.riders.length ?? 0) >= event.trip.seats;
   const confirmed = !!cp && (!isRider || event.request_status === 'accepted');
-  // A rider may pick a driver any time before one accepts (so they can ask more).
-  const canChoose = isRider && event.request_status !== 'accepted';
   // The note-based "cancel ride" applies to a confirmed ride; pending asks each
   // get their own quick cancel in the list below.
   const canCancel = isRider && event.request_status === 'accepted';
@@ -2320,9 +2063,6 @@ function EventDetailBody({
         >
           <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
             <Text style={[styles.detailStatusText, { color: status.color }]}>{status.text}</Text>
-            <Text style={styles.detailStatusVisibility}>
-              {event.is_private ? '🔒 Private' : '🌐 Public'}
-            </Text>
           </View>
           {isRider && event.request_status === 'pending' && (
             <Text style={styles.detailStatusSub}>
@@ -2569,13 +2309,6 @@ function EventDetailBody({
           )}
         </>
       )}
-      {canChoose && (
-        <Pressable onPress={onChoose} style={[styles.button, { marginTop: 16 }]}>
-          <Text style={styles.buttonText}>
-            {event.request_status === 'pending' ? 'Ask another driver' : 'Find a driver'}
-          </Text>
-        </Pressable>
-      )}
       {event.chat_targets.length > 0 && (
         <View style={{ marginTop: 16 }}>
           <Text style={styles.sectionTitle}>Chat</Text>
@@ -2610,7 +2343,6 @@ function EventDetailBody({
       {isDriver && event.invite_code && !seatsFull && (
         <InviteCodeShare
           code={event.invite_code}
-          isPrivate={event.is_private}
           redeemedBy={event.invite_redeemed_by}
         />
       )}
@@ -2628,11 +2360,6 @@ function EventDetailBody({
             </View>
           ))}
         </View>
-      )}
-      {isDriver && !event.is_private && !seatsFull && (
-        <Pressable onPress={onInvite} style={styles.subtleLinkBtn} hitSlop={6}>
-          <Text style={styles.subtleLinkText}>+ Find riders to invite</Text>
-        </Pressable>
       )}
       {(canCancel || canCancelAllRiders || canMarkDone) && (
         <View style={styles.bottomActionRow}>
@@ -2695,14 +2422,6 @@ export default function App() {
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupEvents, setGroupEvents] = useState<GroupEvent[]>([]);
   const [groupEventsLoading, setGroupEventsLoading] = useState(false);
-
-  // The people picker — a rider choosing a driver, or a driver inviting a rider.
-  const [picking, setPicking] = useState<EventOut | null>(null);
-  const [pickerMode, setPickerMode] = useState<'choose' | 'invite'>('choose');
-  const [candidates, setCandidates] = useState<CandidateDriver[]>([]);
-  const [candLoading, setCandLoading] = useState(false);
-  const [sendingTo, setSendingTo] = useState<string | null>(null);
-  const [pickMessage, setPickMessage] = useState('');
 
   // Open chat thread — a persistent conversation keyed by the OTHER ACCOUNT,
   // not by any single ride request.
@@ -3088,8 +2807,6 @@ export default function App() {
     setChangedEvents({});
     setDetail(null);
     setChat(null);
-    setPicking(null);
-    setCandidates([]);
     setPendingHome(null);
     setFormVisible(false);
     setPlacing(false);
@@ -3116,7 +2833,6 @@ export default function App() {
   // selected before the deadline quietly slipped by.
   const selected = events.find((e) => e.id === selectedId && !isPastEvent(e)) ?? null;
   const selCarpool = selected?.your_carpool ?? null;
-  const others = selected?.others_to_destination ?? [];
 
   // Matched: show ONLY your carpool (you + driver + co-riders) for a clean,
   // zoomed-in view. Unmatched: show your pin plus others heading your way.
@@ -3270,7 +2986,7 @@ export default function App() {
   }
 
   /** Validate, persist to the server, and show it. Returns an error or null. */
-  async function addEvent(trip: Trip, days: Recurrence, isPrivate: boolean): Promise<string | null> {
+  async function addEvent(trip: Trip, days: Recurrence): Promise<string | null> {
     if (!ownerId) return 'Still starting up — try again in a moment';
     // A past or manually-completed event is done — it shouldn't block a new
     // event from being created at the same time.
@@ -3283,7 +2999,7 @@ export default function App() {
       // generic "Home" server-side), so future form opens prefill something
       // better than "Pinned on map."
       await saveHome({ lat: trip.origin.lat, lng: trip.origin.lng, label: pendingHome?.label });
-      const created = await createEvent(ownerId, trip, days, isPrivate);
+      const created = await createEvent(ownerId, trip, days);
       // A background poll may have already fetched this event — append only if
       // it's not present, so we never render two rows with the same key.
       setEvents((cur) => (cur.some((e) => e.id === created.id) ? cur : [...cur, created]));
@@ -3326,7 +3042,7 @@ export default function App() {
         const code = created.invite_code;
         Alert.alert(
           'Event added',
-          `Your invite code: ${code}\n\nShare it so a specific rider can request you directly, without them browsing candidates.`,
+          `Your invite code: ${code}\n\nShare it so a specific rider can request you directly.`,
           [
             { text: 'Copy', onPress: () => { Clipboard.setStringAsync(code); } },
             { text: 'Share', onPress: () => { Share.share({ message: `Join my carpool — enter this code in the app: ${code}` }); } },
@@ -3341,9 +3057,9 @@ export default function App() {
   }
 
   /** Save edits to one of the account's own existing events — same id and
-   * invite code, new trip/days/visibility. */
+   * invite code, new trip/days. */
   async function updateEventAction(
-    eventId: string, trip: Trip, days: Recurrence, isPrivate: boolean,
+    eventId: string, trip: Trip, days: Recurrence,
   ): Promise<string | null> {
     if (!ownerId) return 'Still starting up — try again in a moment';
     const clash = events.find((e) => e.id !== eventId && !isPastEvent(e) && eventsConflict(trip, days, e.trip, e.days));
@@ -3352,7 +3068,7 @@ export default function App() {
     }
     try {
       await saveHome({ lat: trip.origin.lat, lng: trip.origin.lng, label: pendingHome?.label });
-      const updated = await updateEvent(ownerId, eventId, trip, days, isPrivate);
+      const updated = await updateEvent(ownerId, eventId, trip, days);
       setEvents((cur) => cur.map((e) => (e.id === updated.id ? updated : e)));
       setSelectedId(updated.id);
       setPendingHome(null);
@@ -3372,14 +3088,14 @@ export default function App() {
 
   /** The code checks out — close the lookup modal, remember it, and open the
    * add-event form prefilled from the driver's trip (destination/time/
-   * recurrence/visibility); `addEvent` finishes the redemption automatically
-   * once that new event is saved, with no separate "pick an event" step that
-   * could mismatch destination/time. */
+   * recurrence); `addEvent` finishes the redemption automatically once that
+   * new event is saved, with no separate "pick an event" step that could
+   * mismatch destination/time. */
   function continueRedeem() {
     if (!redeemPreview) return;
     const code = redeemCode.trim().toUpperCase();
     const prefill = prefillFromDriverTrip(
-      redeemPreview.trip, redeemPreview.days, redeemPreview.is_private, redeemPreview.driver_username, code,
+      redeemPreview.trip, redeemPreview.days, redeemPreview.driver_username, code,
     );
     setPendingRedeemCode(code);
     setRedeemOpen(false);
@@ -3487,48 +3203,6 @@ export default function App() {
     }
     if (dirty) setChangedEvents(next);
   }, [events]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  async function openPickerWith(event: EventOut, mode: 'choose' | 'invite') {
-    if (!ownerId) return;
-    setPicking(event);
-    setPickerMode(mode);
-    setPickMessage('');
-    setCandidates([]);
-    setCandLoading(true);
-    try {
-      const result = mode === 'choose'
-        ? await getCandidates(ownerId, event.id)
-        : await getRiderCandidates(ownerId, event.id);
-      setCandidates(result.candidates);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setCandLoading(false);
-    }
-  }
-  const openPicker = (event: EventOut) => openPickerWith(event, 'choose');
-  const openInvite = (event: EventOut) => openPickerWith(event, 'invite');
-
-  // `targetId` is the OTHER person's event id (a driver event when choosing, a
-  // rider event when inviting).
-  async function sendPick(targetId: string) {
-    if (!ownerId || !picking) return;
-    setSendingTo(targetId);
-    try {
-      const note = pickMessage.trim() || undefined;
-      if (pickerMode === 'choose') {
-        await sendRequest(ownerId, picking.id, targetId, note, 'rider');
-      } else {
-        await sendRequest(ownerId, targetId, picking.id, note, 'driver');
-      }
-      setPicking(null);
-      await refresh(ownerId);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSendingTo(null);
-    }
-  }
 
   function openDetails(e: EventOut) {
     setSelectedId(e.id);
@@ -3937,7 +3611,7 @@ export default function App() {
           <View style={styles.empty}>
             <Text style={styles.emptyTitle}>No events yet</Text>
             <Text style={styles.emptyBody}>
-              Add an event (school, practice…) as a rider or driver, and it'll match automatically.
+              Add an event (school, practice…) as a rider or driver, then share or redeem an invite code to connect.
             </Text>
             <Pressable onPress={() => openForm()} style={styles.button}>
               <Text style={styles.buttonText}>+ Add your first event</Text>
@@ -3957,7 +3631,6 @@ export default function App() {
                       changed={changedEvents[e.id] ?? 0}
                       onSelect={() => setSelectedId(e.id)}
                       onDetails={() => openDetails(e)}
-                      onChooseDriver={() => openPicker(e)}
                       onRemove={() => removeEvent(e.id)}
                     />
                     {isConfirmedEvent(e) && e.your_carpool && (
@@ -4016,14 +3689,8 @@ export default function App() {
                       </Text>
                       <Text style={styles.noMatchBody}>
                         {!isRider
-                          ? `Riders heading to ${selected.trip.destination.label} will ask you for a seat — their requests appear at the top of this screen.${
-                              others.length > 0 ? ` (${others.length} heading your way.)` : ''
-                            }`
-                          : others.length > 0
-                          ? `${others.length} other${others.length === 1 ? ' is' : 's are'} heading to ${
-                              selected.trip.destination.label
-                            }.`
-                          : 'Nobody is heading to your destination yet.'}
+                          ? `Riders heading to ${selected.trip.destination.label} will ask you for a seat once you share your invite code with them — their requests appear at the top of this screen.`
+                          : 'Ask your driver for their invite code to connect.'}
                       </Text>
                       {/* Driver's "Find riders to invite" is now on the event's
                           OWN row above, for the same multi-event reason. */}
@@ -4095,13 +3762,11 @@ export default function App() {
           respondToRequest(id, d);
         }}
         onFocus={focusMember}
-        onChoose={(e) => { setDetail(null); openPicker(e); }}
         onCancel={startCancel}
         onCancelAllRiders={cancelAllRiders}
         onCancelRequest={cancelOneAsk}
         onCancelMember={cancelAcceptedRider}
         onChat={openChat}
-        onInvite={(e) => { setDetail(null); openInvite(e); }}
         onEdit={(e) => { setDetail(null); openEditForm(e); }}
         onOpenRequest={(r) => setDetail({ kind: 'request', request: r })}
         onRefresh={() => { if (token) refresh(token); }}
@@ -4184,22 +3849,6 @@ export default function App() {
         onClose={() => setHistoryOpen(false)}
       />
 
-      <DriverPicker
-        event={picking}
-        owner={ownerId}
-        mode={pickerMode}
-        candidates={candidates}
-        loading={candLoading}
-        sendingTo={sendingTo}
-        message={pickMessage}
-        onMessage={setPickMessage}
-        onSend={sendPick}
-        onClose={() => setPicking(null)}
-        viewerHome={home}
-        myPhoto={profile?.photo_base64 ?? null}
-        myAvatar={profile?.avatar_emoji ?? null}
-      />
-
       {formVisible && ownerId && (
         <AddTripForm
           key={formInstanceKey}
@@ -4264,8 +3913,6 @@ const styles = StyleSheet.create({
   historyTitle: { fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111' },
   historyLink: { paddingVertical: 8, marginBottom: 4 },
   historyLinkText: { fontSize: 13, color: '#64748b', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  subtleLinkBtn: { marginTop: 14, alignSelf: 'flex-start', paddingVertical: 4 },
-  subtleLinkText: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   nudgeBtn: {
     alignSelf: 'flex-start', borderWidth: 1, borderColor: '#3B6FF0', borderRadius: 18,
     paddingHorizontal: 14, paddingVertical: 8,
@@ -4456,7 +4103,6 @@ const styles = StyleSheet.create({
   editEventBtnText: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   detailStatus: { marginTop: 14, borderWidth: 1, borderRadius: 10, padding: 12 },
   detailStatusText: { fontSize: 15, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
-  detailStatusVisibility: { fontSize: 12, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#64748b' },
   detailStatusSub: { fontSize: 13, color: '#64748b', marginTop: 4 },
 
   memberRow: {
@@ -4506,7 +4152,6 @@ const styles = StyleSheet.create({
   changedBadge: { fontSize: 12, color: '#b45309', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginTop: 3 },
   inviteBadge: { fontSize: 12, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginTop: 3 },
   unreadBadge: { fontSize: 12, color: '#dc2626', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', marginTop: 3 },
-  newMatchBadge: { fontSize: 12, color: '#0d9488', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginTop: 3 },
   invitedRow: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     paddingVertical: 9, borderBottomWidth: 1, borderBottomColor: '#f1f5f9',

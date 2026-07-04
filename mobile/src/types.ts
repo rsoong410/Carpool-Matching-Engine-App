@@ -61,18 +61,6 @@ export interface Carpool {
   route_geometry: [number, number][] | null;
 }
 
-export interface MatchResponse {
-  carpools: Carpool[];
-  unmatched: Trip[];
-}
-
-/** Result of posting YOUR trip against the server-side pool of other people. */
-export interface FindMatchResponse {
-  matched: boolean;
-  your_carpool: Carpool | null;
-  others_to_destination: Trip[];
-}
-
 /** Lifecycle of a rider's ride request to a driver. */
 export type RequestStatus = 'pending' | 'accepted' | 'declined' | 'cancelled';
 
@@ -83,7 +71,6 @@ export interface EventOut {
   trip: Trip;
   matched: boolean;
   your_carpool: Carpool | null;
-  others_to_destination: Trip[];
   // For rider events that have sent a request: its status + the driver you're
   // waiting on. Null on driver events (and rider events with no candidate).
   request_status: RequestStatus | null;
@@ -98,7 +85,6 @@ export interface EventOut {
   pending_invite_requests: PendingInvite[]; // same, with request_id (to cancel one)
   driver_location: DriverLocation | null; // rider: their confirmed driver's live position
   my_rating: number | null; // rider: stars they already gave this driver (if any)
-  is_private: boolean; // hidden from candidate matching when true
   invite_code: string | null; // every event has one — share to let someone join directly
   invite_redeemed_by: string[]; // usernames who joined via this event's invite code
   accepted_request_ids: Record<string, string>; // driver: rider_event_id -> request_id
@@ -273,13 +259,12 @@ export interface RedeemInviteResult {
 }
 
 /** What an invite code is FOR, looked up WITHOUT redeeming it — lets the
- * redeemer's form prefill destination/time/recurrence/visibility so the new
- * rider event actually matches the driver's trip. */
+ * redeemer's form prefill destination/time/recurrence so the new rider event
+ * actually matches the driver's trip. */
 export interface InvitePreview {
   driver_username: string | null;
   trip: Trip;
   days: number[];
-  is_private: boolean;
   // The driver's CURRENT car (confirmed riders only — you're not in it yet)
   // with real route geometry, so you can see the actual itinerary you'd be
   // joining. Null if the driver has no confirmed riders yet.
