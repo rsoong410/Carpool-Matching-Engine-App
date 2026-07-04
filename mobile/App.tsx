@@ -3722,12 +3722,12 @@ export default function App() {
           <Text style={[styles.bottomTabLabel, activeTab === 'events' && styles.bottomTabLabelActive]}>Events</Text>
         </Pressable>
         <Pressable
-          onPress={() => setActiveTab('calendar')}
+          onPress={() => setActiveTab('groups')}
           style={styles.bottomTabBtn}
           hitSlop={4}
         >
-          <Text style={[styles.bottomTabIcon, activeTab === 'calendar' && styles.bottomTabIconActive]}>📅</Text>
-          <Text style={[styles.bottomTabLabel, activeTab === 'calendar' && styles.bottomTabLabelActive]}>Calendar</Text>
+          <Text style={[styles.bottomTabIcon, activeTab === 'groups' && styles.bottomTabIconActive]}>👪</Text>
+          <Text style={[styles.bottomTabLabel, activeTab === 'groups' && styles.bottomTabLabelActive]}>Groups</Text>
         </Pressable>
         <Pressable
           onPress={() => setActiveTab('friends')}
@@ -3738,12 +3738,12 @@ export default function App() {
           <Text style={[styles.bottomTabLabel, activeTab === 'friends' && styles.bottomTabLabelActive]}>Friends</Text>
         </Pressable>
         <Pressable
-          onPress={() => setActiveTab('groups')}
+          onPress={() => setActiveTab('calendar')}
           style={styles.bottomTabBtn}
           hitSlop={4}
         >
-          <Text style={[styles.bottomTabIcon, activeTab === 'groups' && styles.bottomTabIconActive]}>👪</Text>
-          <Text style={[styles.bottomTabLabel, activeTab === 'groups' && styles.bottomTabLabelActive]}>Groups</Text>
+          <Text style={[styles.bottomTabIcon, activeTab === 'calendar' && styles.bottomTabIconActive]}>📅</Text>
+          <Text style={[styles.bottomTabLabel, activeTab === 'calendar' && styles.bottomTabLabelActive]}>Calendar</Text>
         </Pressable>
       </View>
 

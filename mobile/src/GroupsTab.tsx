@@ -163,21 +163,13 @@ export function GroupsTab({
     <View style={styles.screen}>
       <Text style={styles.title}>Groups</Text>
       <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
-        <View style={{ flexDirection: 'row', gap: 8 }}>
-          <Pressable onPress={() => setGeForm('create')} style={[styles.inviteBtn, { flex: 1 }]}>
-            <Text style={styles.inviteBtnText}>+ New group event</Text>
-          </Pressable>
-          <Pressable onPress={() => setGeForm('join')} style={[styles.inviteBtn, styles.inviteBtnOutline, { flex: 1 }]}>
-            <Text style={[styles.inviteBtnText, styles.inviteBtnOutlineText]}>Join with code</Text>
-          </Pressable>
-        </View>
         <Text style={styles.sectionLabel}>
           {groupEvents.length > 0 ? `${groupEvents.length} group event${groupEvents.length === 1 ? '' : 's'}` : 'Your group events'}
         </Text>
         {groupEventsLoading ? (
           <ActivityIndicator style={{ marginTop: 12 }} />
         ) : groupEvents.length === 0 ? (
-          <Text style={styles.empty}>None yet — create one or join with a code above.</Text>
+          <Text style={styles.empty}>None yet — create one or join with a code below.</Text>
         ) : (
           groupEvents.map((ge) => (
             <Pressable key={ge.id} onPress={() => setViewingGe(ge)} style={styles.row}>
@@ -186,8 +178,30 @@ export function GroupsTab({
             </Pressable>
           ))
         )}
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+          <Pressable onPress={() => setGeForm('join')} style={[styles.inviteBtn, styles.inviteBtnOutline, { flex: 1 }]}>
+            <Text style={[styles.inviteBtnText, styles.inviteBtnOutlineText]}>Join with code</Text>
+          </Pressable>
+          <Pressable onPress={() => setGeForm('create')} style={[styles.inviteBtn, { flex: 1 }]}>
+            <Text style={styles.inviteBtnText}>+ New group event</Text>
+          </Pressable>
+        </View>
 
         <View style={styles.divider} />
+
+        <Text style={styles.sectionLabel}>{groups.length > 0 ? `${groups.length} group${groups.length === 1 ? '' : 's'}` : 'Your groups'}</Text>
+        {loading ? (
+          <ActivityIndicator style={{ marginTop: 12 }} />
+        ) : groups.length === 0 ? (
+          <Text style={styles.empty}>No groups yet — create one or join with a code below.</Text>
+        ) : (
+          groups.map((g) => (
+            <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.row}>
+              <Text style={styles.name} numberOfLines={1}>{g.name}</Text>
+              <Text style={styles.memberCount}>{g.members.length} member{g.members.length === 1 ? '' : 's'} ›</Text>
+            </Pressable>
+          ))
+        )}
 
         <View style={styles.addRow}>
           <TextInput
@@ -217,20 +231,6 @@ export function GroupsTab({
           </Pressable>
         </View>
         {error && <Text style={styles.error}>{error}</Text>}
-
-        <Text style={styles.sectionLabel}>{groups.length > 0 ? `${groups.length} group${groups.length === 1 ? '' : 's'}` : 'Your groups'}</Text>
-        {loading ? (
-          <ActivityIndicator style={{ marginTop: 12 }} />
-        ) : groups.length === 0 ? (
-          <Text style={styles.empty}>No groups yet — create one or join with a code above.</Text>
-        ) : (
-          groups.map((g) => (
-            <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.row}>
-              <Text style={styles.name} numberOfLines={1}>{g.name}</Text>
-              <Text style={styles.memberCount}>{g.members.length} member{g.members.length === 1 ? '' : 's'} ›</Text>
-            </Pressable>
-          ))
-        )}
       </ScrollView>
 
       {geForm && (

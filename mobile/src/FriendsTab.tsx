@@ -77,52 +77,50 @@ export function FriendsTab({
     <View style={styles.screen}>
       <Text style={styles.title}>Friends</Text>
 
-      <Pressable onPress={invite} disabled={inviting} style={[styles.inviteBtn, inviting && { opacity: 0.6 }]}>
-        <Text style={styles.inviteBtnText}>{inviting ? 'Creating…' : '+ Invite a friend'}</Text>
-      </Pressable>
-      {mintedCode && (
-        <View style={styles.mintedBox}>
-          <Text style={styles.mintedLabel}>Your invite code</Text>
-          <Text style={styles.mintedCode}>{mintedCode}</Text>
-        </View>
-      )}
+      <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+        <Text style={styles.sectionLabel}>{friends.length > 0 ? `${friends.length} friend${friends.length === 1 ? '' : 's'}` : 'Your friends'}</Text>
+        {loading ? (
+          <ActivityIndicator style={{ marginTop: 20 }} />
+        ) : friends.length === 0 ? (
+          <Text style={styles.empty}>No friends yet — invite someone below.</Text>
+        ) : (
+          friends.map((f) => (
+            <View key={f.owner} style={styles.row}>
+              <Text style={styles.name} numberOfLines={1}>{f.username ?? 'Someone'}</Text>
+              <Pressable onPress={() => confirmRemove(f)} hitSlop={8}>
+                <Text style={styles.remove}>Remove</Text>
+              </Pressable>
+            </View>
+          ))
+        )}
 
-      <Text style={styles.sectionLabel}>Have a code?</Text>
-      <View style={styles.addRow}>
-        <TextInput
-          style={styles.addInput}
-          placeholder="e.g. AB23CD"
-          value={addCode}
-          onChangeText={setAddCode}
-          autoCapitalize="characters"
-          autoCorrect={false}
-          maxLength={6}
-        />
-        <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
-          <Text style={styles.addBtnText}>{redeeming ? '…' : 'Add'}</Text>
+        <Pressable onPress={invite} disabled={inviting} style={[styles.inviteBtn, { marginTop: 14 }, inviting && { opacity: 0.6 }]}>
+          <Text style={styles.inviteBtnText}>{inviting ? 'Creating…' : '+ Invite a friend'}</Text>
         </Pressable>
-      </View>
-      {error && <Text style={styles.error}>{error}</Text>}
+        {mintedCode && (
+          <View style={styles.mintedBox}>
+            <Text style={styles.mintedLabel}>Your invite code</Text>
+            <Text style={styles.mintedCode}>{mintedCode}</Text>
+          </View>
+        )}
 
-      <Text style={styles.sectionLabel}>{friends.length > 0 ? `${friends.length} friend${friends.length === 1 ? '' : 's'}` : 'Your friends'}</Text>
-      {loading ? (
-        <ActivityIndicator style={{ marginTop: 20 }} />
-      ) : (
-        <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
-          {friends.length === 0 ? (
-            <Text style={styles.empty}>No friends yet — invite someone above.</Text>
-          ) : (
-            friends.map((f) => (
-              <View key={f.owner} style={styles.row}>
-                <Text style={styles.name} numberOfLines={1}>{f.username ?? 'Someone'}</Text>
-                <Pressable onPress={() => confirmRemove(f)} hitSlop={8}>
-                  <Text style={styles.remove}>Remove</Text>
-                </Pressable>
-              </View>
-            ))
-          )}
-        </ScrollView>
-      )}
+        <Text style={styles.sectionLabel}>Have a code?</Text>
+        <View style={styles.addRow}>
+          <TextInput
+            style={styles.addInput}
+            placeholder="e.g. AB23CD"
+            value={addCode}
+            onChangeText={setAddCode}
+            autoCapitalize="characters"
+            autoCorrect={false}
+            maxLength={6}
+          />
+          <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
+            <Text style={styles.addBtnText}>{redeeming ? '…' : 'Add'}</Text>
+          </Pressable>
+        </View>
+        {error && <Text style={styles.error}>{error}</Text>}
+      </ScrollView>
     </View>
   );
 }
