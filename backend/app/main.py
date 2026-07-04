@@ -564,6 +564,9 @@ class GroupEventOut(BaseModel):
     out_arrive_by: datetime                 # the single shared "be there by" time
     ret_leave_at: datetime | None = None    # when the event lets out (two_way only)
     invite_code: str
+    # False when this event was posted to a group the viewer belongs to but
+    # they haven't joined (yet) — the client renders those as invitations.
+    joined: bool = True
     participants: list[ParticipantOut] = []
     # Every per-date drive answer on this event — shipped with the payload so
     # the client can compute its own "can you drive tomorrow?" prompt without
@@ -594,13 +597,13 @@ def _participant_out(row) -> ParticipantOut:
     )
 
 
-def _group_event_out(row) -> GroupEventOut:
+def _group_event_out(row, joined: bool = True) -> GroupEventOut:
     return GroupEventOut(
         id=row["id"], group_id=row["group_id"], owner=row["owner"], title=row["title"],
         destination=Location(lat=row["dest_lat"], lng=row["dest_lng"], label=row["dest_label"] or ""),
         days=json.loads(row["days"]), two_way=bool(row["two_way"]),
         out_arrive_by=row["out_arrive_by"], ret_leave_at=row["ret_leave_at"],
-        invite_code=row["invite_code"],
+        invite_code=row["invite_code"], joined=joined,
         participants=[_participant_out(p) for p in db.list_participants(row["id"])],
         availability=[
             AvailabilityOut(owner=a["owner"], occ_date=a["occ_date"], state=a["state"])
@@ -698,7 +701,9 @@ def create_group_event(body: CreateGroupEventBody) -> GroupEventOut:
 
 @app.get("/group-events", response_model=GroupEventsResponse)
 def list_group_events(owner: str) -> GroupEventsResponse:
-    return GroupEventsResponse(group_events=[_group_event_out(g) for g in db.list_group_events_for_owner(owner)])
+    return GroupEventsResponse(group_events=[
+        _group_event_out(g, joined=bool(g["joined"])) for g in db.list_group_events_for_owner(owner)
+    ])
 
 
 class EventInviteOut(BaseModel):
@@ -736,10 +741,30 @@ def list_event_invites(owner: str) -> EventInvitesResponse:
 @app.get("/group-events/{group_event_id}", response_model=GroupEventOut)
 def get_group_event(group_event_id: str, owner: str) -> GroupEventOut:
     row = db.get_group_event(group_event_id)
-    participant = db.get_participant(group_event_id, owner)
-    if row is None or participant is None or participant["status"] != "joined":
+    if row is None:
         raise HTTPException(404, "no such group event for this owner")
-    return _group_event_out(row)
+    participant = db.get_participant(group_event_id, owner)
+    if participant is not None and participant["status"] == "joined":
+        return _group_event_out(row, joined=True)
+    # Not (currently) a participant — a member of the event's group may
+    # still PREVIEW it (that's how they decide whether to join the
+    # group-posted plan). Everyone else: not yours to see.
+    if row["group_id"] is not None and db.is_group_member(row["group_id"], owner):
+        return _group_event_out(row, joined=False)
+    raise HTTPException(404, "no such group event for this owner")
+
+
+@app.delete("/group-events/{group_event_id}")
+def delete_group_event(group_event_id: str, owner: str) -> dict[str, bool]:
+    """Remove an event entirely — creator only. Everything hanging off it
+    (participants, assignments, per-date answers, pending invites) goes
+    with it; other families simply see it disappear."""
+    row = db.get_group_event(group_event_id)
+    if row is None:
+        raise HTTPException(404, "no such group event")
+    if row["owner"] != owner:
+        raise HTTPException(403, "only the event's creator can delete it")
+    return {"deleted": db.delete_group_event(group_event_id)}
 
 
 class RedeemGroupEventBody(BaseModel):

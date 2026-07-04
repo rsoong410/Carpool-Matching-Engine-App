@@ -396,6 +396,64 @@ def test_update_participation_changes_own_join_but_requires_having_joined():
     assert mine["can_drive_out"] is True and mine["seats"] == 4
 
 
+def test_group_members_see_posted_events_as_invitations():
+    """An event posted to a group shows up for EVERY member — joined for the
+    poster, `joined: false` (an invitation) for members who haven't joined.
+    Joining flips it to a normal joined event with no duplicate row."""
+    owner = client.post("/signup", json={"username": f"vis-o-{os.getpid()}", "password": "secret"}).json()
+    member = client.post("/signup", json={"username": f"vis-m-{os.getpid()}", "password": "secret"}).json()
+    outsider = client.post("/signup", json={"username": f"vis-x-{os.getpid()}", "password": "secret"}).json()
+    group = client.post("/groups", json={"owner": owner["token"], "name": "Visibility"}).json()
+    client.post("/groups/redeem", json={"owner": member["token"], "code": group["invite_code"]})
+    ge = client.post("/group-events", json={**_group_event_body(owner["token"]), "group_id": group["id"]}).json()
+
+    # The member sees it (unjoined) without any invite/code, and can preview it.
+    listed = client.get("/group-events", params={"owner": member["token"]}).json()["group_events"]
+    mine = [g for g in listed if g["id"] == ge["id"]]
+    assert len(mine) == 1 and mine[0]["joined"] is False
+    preview = client.get(f"/group-events/{ge['id']}", params={"owner": member["token"]}).json()
+    assert preview["joined"] is False
+
+    # An outsider sees nothing.
+    assert not any(g["id"] == ge["id"] for g in
+                   client.get("/group-events", params={"owner": outsider["token"]}).json()["group_events"])
+    assert client.get(f"/group-events/{ge['id']}", params={"owner": outsider["token"]}).status_code == 404
+
+    # Joining flips it to joined — exactly one row, no invitation duplicate.
+    client.post(f"/group-events/{ge['id']}/join", json={
+        "owner": member["token"], "participant": _participant(37.7570, -122.4275),
+    })
+    listed = client.get("/group-events", params={"owner": member["token"]}).json()["group_events"]
+    mine = [g for g in listed if g["id"] == ge["id"]]
+    assert len(mine) == 1 and mine[0]["joined"] is True
+
+
+def test_delete_group_event_is_creator_only_and_cascades():
+    owner = client.post("/signup", json={"username": f"del-o-{os.getpid()}", "password": "secret"}).json()
+    ge = client.post("/group-events", json=_group_event_body(
+        owner["token"], participant=_participant(37.7560, -122.4290, can_drive=True, seats=3),
+    )).json()
+    joiner = client.post("/signup", json={"username": f"del-j-{os.getpid()}", "password": "secret"}).json()
+    client.post("/group-events/redeem", json={
+        "owner": joiner["token"], "code": ge["invite_code"],
+        "participant": _participant(37.7570, -122.4275),
+    })
+    client.post(f"/group-events/{ge['id']}/propose", json={"owner": owner["token"]})
+
+    # A non-creator can't delete it.
+    assert client.delete(f"/group-events/{ge['id']}", params={"owner": joiner["token"]}).status_code == 403
+
+    assert client.delete(f"/group-events/{ge['id']}", params={"owner": owner["token"]}).json()["deleted"] is True
+    # Gone for everyone, along with everything hanging off it.
+    assert client.get(f"/group-events/{ge['id']}", params={"owner": owner["token"]}).status_code == 404
+    assert not any(g["id"] == ge["id"] for g in
+                   client.get("/group-events", params={"owner": joiner["token"]}).json()["group_events"])
+    assert client.get(f"/group-events/{ge['id']}/assignments",
+                      params={"owner": owner["token"]}).status_code == 404
+    # Deleting again -> 404.
+    assert client.delete(f"/group-events/{ge['id']}", params={"owner": owner["token"]}).status_code == 404
+
+
 def test_single_time_ordering_is_validated():
     """The single-time model still catches impossible inputs: leaving after
     the event starts, or needing to be home before it even lets out."""

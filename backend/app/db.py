@@ -701,17 +701,57 @@ def get_group_event_by_invite_code(code: str) -> sqlite3.Row | None:
 
 
 def list_group_events_for_owner(owner: str) -> list[sqlite3.Row]:
-    """Every group event `owner` currently participates in ('joined' status),
-    most recently joined first."""
+    """Every group event `owner` can SEE: ones they currently participate in
+    ('joined' — the `joined` column comes back 1) plus ones posted to a group
+    they belong to but haven't joined yet (`joined` = 0 — the client shows
+    those as invitations). Someone who explicitly LEFT a group-posted event
+    still sees it as an invitation again — deliberately: leaving isn't a
+    permanent opt-out of the group's plans, and re-joining stays one tap.
+    Joined first (newest join first), then broadcast invitations."""
     conn = _connect()
     try:
         return conn.execute(
-            """SELECT ge.* FROM group_events ge
+            """SELECT ge.*, 1 AS joined FROM group_events ge
                JOIN event_participants p ON p.group_event_id = ge.id
                WHERE p.owner = ? AND p.status = 'joined'
-               ORDER BY p.joined_at DESC""",
-            (owner,),
+
+               UNION
+
+               SELECT ge.*, 0 AS joined FROM group_events ge
+               JOIN group_members gm ON gm.group_id = ge.group_id AND gm.owner = ?
+               WHERE NOT EXISTS (
+                   SELECT 1 FROM event_participants p
+                   WHERE p.group_event_id = ge.id AND p.owner = ? AND p.status = 'joined'
+               )
+               ORDER BY joined DESC, created_at DESC""",
+            (owner, owner, owner),
         ).fetchall()
+    finally:
+        conn.close()
+
+
+def delete_group_event(group_event_id: str) -> bool:
+    """Remove an event and EVERYTHING hanging off it — participants,
+    assignments (+ their member rows), per-date exceptions/availability,
+    and pending friend invites. One connection, so a crash can't leave a
+    half-deleted event."""
+    conn = _connect()
+    try:
+        assignment_ids = [
+            r["id"] for r in conn.execute(
+                "SELECT id FROM assignments WHERE group_event_id = ?", (group_event_id,)
+            ).fetchall()
+        ]
+        for aid in assignment_ids:
+            conn.execute("DELETE FROM assignment_members WHERE assignment_id = ?", (aid,))
+        conn.execute("DELETE FROM assignments WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM occurrence_exceptions WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM occurrence_availability WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM event_invites WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM event_participants WHERE group_event_id = ?", (group_event_id,))
+        cur = conn.execute("DELETE FROM group_events WHERE id = ?", (group_event_id,))
+        conn.commit()
+        return cur.rowcount > 0
     finally:
         conn.close()
 
