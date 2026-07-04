@@ -21,7 +21,7 @@ import { Carpool, ProposedCar, ProposedLeg } from './types';
  * destination for display only: the interesting point on a dropoff leg is
  * where they get out. Route geometry (when present) is server-computed and
  * already correct either way. */
-function displayCarpool(cp: Carpool): Carpool {
+export function displayCarpool(cp: Carpool): Carpool {
   if (cp.leg_mode !== 'dropoff') return cp;
   return {
     ...cp,

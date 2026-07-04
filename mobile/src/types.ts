@@ -415,6 +415,14 @@ export interface GroupEvent {
   availability: AvailabilityEntry[]; // every per-date drive answer on this event
 }
 
+/** A friend shared an event straight to you — preview it, then accept with
+ * your own participation (no code to type) or decline. */
+export interface EventInvite {
+  from_owner: string;
+  from_username: string | null;
+  group_event: GroupEvent;
+}
+
 /** One person's role in a proposed car — the solver's OUTPUT, never
  * self-declared. `response` is THIS person's own accept/decline. */
 export interface ProposedMember {

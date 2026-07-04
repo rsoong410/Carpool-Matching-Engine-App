@@ -12,7 +12,7 @@ import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleShe
 import { EditParticipationModal } from './EditParticipationModal';
 import { GroupEventDetail } from './GroupEventDetail';
 import { GroupEventForm } from './GroupEventForm';
-import { ChatThread, Group, GroupEvent } from './types';
+import { ChatThread, Friend, Group, GroupEvent } from './types';
 
 function GroupDetail({
   group,
@@ -103,6 +103,7 @@ export function GroupsTab({
   onCreate,
   onRedeem,
   onLeaveOrRemove,
+  friends = [],
   groupEvents,
   groupEventsLoading,
   onGroupEventChanged,
@@ -119,6 +120,8 @@ export function GroupsTab({
   groupEventsLoading: boolean;
   // Created, joined, or edited — the parent refreshes its own list from the
   // returned event (it's already the full up-to-date object).
+  // For the create flow's Share step (invite friends directly).
+  friends?: Friend[];
   onGroupEventChanged: (ge: GroupEvent) => void;
   onLeaveGroupEvent: (groupEventId: string) => Promise<void>;
   onOpenChat: (thread: ChatThread, title: string) => void;
@@ -247,6 +250,8 @@ export function GroupsTab({
         <GroupEventForm
           owner={meId}
           mode={geForm}
+          friends={friends}
+          groups={groups}
           onClose={() => setGeForm(null)}
           onDone={(ge) => { onGroupEventChanged(ge); setGeForm(null); }}
         />

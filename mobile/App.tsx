@@ -52,8 +52,11 @@ import {
   getProfile,
   getPreviewRoute,
   incomingRequests,
+  getGroupEventAssignments,
   inviteFriend,
   leaveGroupEvent,
+  listEventInvites,
+  respondEventInvite,
   listEvents,
   listFriends,
   listGroupEvents,
@@ -75,6 +78,10 @@ import {
 } from './src/api';
 import { CalendarTab } from './src/CalendarTab';
 import { CarpoolMap } from './src/CarpoolMap';
+import { EditParticipationModal } from './src/EditParticipationModal';
+import { GroupEventDetail } from './src/GroupEventDetail';
+import { GroupEventForm } from './src/GroupEventForm';
+import { displayCarpool } from './src/ProposedAssignmentView';
 import { ChatListModal } from './src/ChatListModal';
 import { ChatModal } from './src/ChatModal';
 import { isConfirmedEvent, scheduleLines } from './src/eventStatus';
@@ -105,6 +112,7 @@ import {
   ContactOut,
   DoneConfirmation,
   EditNotice,
+  EventInvite,
   EventOut,
   Friend,
   Group,
@@ -113,6 +121,7 @@ import {
   MultiPreview,
   OutgoingRequest,
   Profile,
+  ProposeResult,
   Recurrence,
   RequestOut,
   Trip,
@@ -2425,6 +2434,15 @@ export default function App() {
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupEvents, setGroupEvents] = useState<GroupEvent[]>([]);
   const [groupEventsLoading, setGroupEventsLoading] = useState(false);
+  // The unified main screen: group events ARE the events now.
+  const [eventInvites, setEventInvites] = useState<EventInvite[]>([]);
+  const [createOpen, setCreateOpen] = useState(false);      // new-event flow (describe -> share -> review)
+  const [joinOpen, setJoinOpen] = useState(false);          // join-with-code flow (the header key button)
+  const [selectedGeId, setSelectedGeId] = useState<string | null>(null); // which event the map shows
+  const [selLegs, setSelLegs] = useState<ProposeResult | null>(null);    // its latest proposed assignment
+  const [geDetailId, setGeDetailId] = useState<string | null>(null);
+  const [geEditing, setGeEditing] = useState<GroupEvent | null>(null);
+  const [acceptingInvite, setAcceptingInvite] = useState<EventInvite | null>(null);
 
   // Open chat thread — a persistent conversation keyed by the OTHER ACCOUNT,
   // not by any single ride request.
@@ -2644,9 +2662,10 @@ export default function App() {
   }, [token]);
 
   // Poll every 8s while logged in so accept/decline and "waiting" update live.
+  // Group events + invites ride the same tick (they're the main screen now).
   useEffect(() => {
     if (!token) return;
-    const id = setInterval(() => refresh(token), 8000);
+    const id = setInterval(() => { refresh(token); loadGroupEvents(token); }, 8000);
     return () => clearInterval(id);
   }, [token]);
 
@@ -2738,7 +2757,9 @@ export default function App() {
   async function loadGroupEvents(owner: string) {
     setGroupEventsLoading(true);
     try {
-      setGroupEvents(await listGroupEvents(owner));
+      const [ges, invites] = await Promise.all([listGroupEvents(owner), listEventInvites(owner)]);
+      setGroupEvents(ges);
+      setEventInvites(invites);
     } catch {
       /* offline — keep showing whatever we already had */
     } finally {
@@ -2789,6 +2810,48 @@ export default function App() {
       return [{ ge, iso }];
     });
   }, [groupEvents, ownerId]);
+
+  // The map shows the SELECTED event's latest proposed assignment (both
+  // legs' cars). Viewing never triggers a solve — same stance as
+  // GroupEventDetail's own section.
+  useEffect(() => {
+    if (!ownerId || !selectedGeId) { setSelLegs(null); return; }
+    let alive = true;
+    getGroupEventAssignments(ownerId, selectedGeId)
+      .then((r) => { if (alive) setSelLegs(r); })
+      .catch(() => { if (alive) setSelLegs(null); });
+    return () => { alive = false; };
+  }, [ownerId, selectedGeId, groupEvents]);
+
+  const geMapCarpools = useMemo(() => {
+    const cars = [...(selLegs?.outbound?.cars ?? []), ...(selLegs?.return_leg?.cars ?? [])];
+    return cars.filter((c) => c.carpool != null).map((c) => displayCarpool(c.carpool!));
+  }, [selLegs]);
+  const geMapTrips = useMemo(
+    () => geMapCarpools.flatMap((cp) => [cp.driver, ...cp.riders]),
+    [geMapCarpools],
+  );
+
+  const liveGeDetail = geDetailId ? groupEvents.find((g) => g.id === geDetailId) ?? null : null;
+
+  function openCreateEvent() {
+    // Same gate the old form had: carpool partners need a way to reach you.
+    if (profileComplete === false) {
+      setProfileVisible(true);
+      return;
+    }
+    setCreateOpen(true);
+  }
+
+  async function declineEventInvite(inv: EventInvite) {
+    if (!ownerId) return;
+    try {
+      await respondEventInvite(ownerId, inv.group_event.id, 'decline');
+      setEventInvites((cur) => cur.filter((i) => i.group_event.id !== inv.group_event.id));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
 
   async function answerDrivePrompt(ge: GroupEvent, iso: string, state: 'yes' | 'no') {
     if (!ownerId) return;
@@ -3476,7 +3539,7 @@ export default function App() {
     <View style={styles.container}>
       <StatusBar style="auto" />
       {activeTab === 'calendar' ? (
-        <CalendarTab events={events} onSelectEvent={openDetails} />
+        <CalendarTab events={groupEvents} meId={ownerId} onSelectEvent={(ge) => setGeDetailId(ge.id)} />
       ) : activeTab === 'friends' ? (
         <FriendsTab
           friends={friends}
@@ -3493,6 +3556,7 @@ export default function App() {
           onCreate={doCreateGroup}
           onRedeem={doRedeemGroup}
           onLeaveOrRemove={doLeaveOrRemoveGroupMember}
+          friends={friends}
           groupEvents={groupEvents}
           groupEventsLoading={groupEventsLoading}
           onGroupEventChanged={upsertGroupEvent}
@@ -3522,35 +3586,23 @@ export default function App() {
             </View>
           )}
         </Pressable>
-        <Pressable onPress={openRedeem} style={styles.gearBtn} hitSlop={6}>
+        <Pressable onPress={() => setJoinOpen(true)} style={styles.gearBtn} hitSlop={6}>
           <Text style={styles.gearIcon}>🔑</Text>
         </Pressable>
         <Pressable onPress={() => setProfileVisible(true)} style={styles.gearBtn} hitSlop={6}>
           <Text style={styles.gearIcon}>⚙</Text>
         </Pressable>
-        <Pressable onPress={() => openForm()} style={styles.addChip}>
+        <Pressable onPress={openCreateEvent} style={styles.addChip}>
           <Text style={styles.addChipText}>+ Add event</Text>
         </Pressable>
       </View>
 
       <CarpoolMap
-        trips={mapTrips}
-        carpools={mapCarpools}
-        unconfirmedCarpools={unconfirmedCarpools}
-        soloRoutes={mapSoloRoutes}
-        previewRoutes={mapPreviewRoutes}
-        photosById={mapPhotos}
-        avatarsById={mapAvatars}
+        trips={geMapTrips}
+        carpools={geMapCarpools}
         homeFallback={home}
-        meId={meId}
         selectedId={null}
         onSelect={() => {}}
-        placeMode={placing}
-        pendingHome={pendingHome}
-        onPlace={onPlace}
-        focusToken={focusToken}
-        pendingCarpools={pendingForSelected}
-        liveDriver={selected?.driver_location ?? null}
       />
       <Legend />
 
@@ -3561,79 +3613,6 @@ export default function App() {
             <Text style={styles.errorHint}>
               Is the backend running? (uvicorn app.main:app --reload)
             </Text>
-          </View>
-        )}
-
-        {doneConfirmations.length > 0 && (
-          <View style={{ marginBottom: 4 }}>
-            <Text style={styles.sectionTitle}>Ride done?</Text>
-            {doneConfirmations.map((c) => (
-              <View key={c.request_id} style={styles.doneConfirmCard}>
-                <Text style={styles.doneConfirmText} numberOfLines={2}>
-                  {c.counterpart_username ?? 'Someone'} marked this ride as done — is it done for you too?
-                </Text>
-                <View style={{ flexDirection: 'row', gap: 10, marginTop: 10 }}>
-                  <Pressable onPress={() => dismissDoneConfirmation(c.request_id)} style={styles.doneConfirmNo}>
-                    <Text style={styles.doneConfirmNoText}>Not yet</Text>
-                  </Pressable>
-                  <Pressable onPress={() => confirmRideDone(c)} style={styles.doneConfirmYes}>
-                    <Text style={styles.doneConfirmYesText}>✓ Yes, done</Text>
-                  </Pressable>
-                </View>
-              </View>
-            ))}
-          </View>
-        )}
-
-        {notices.length > 0 && (
-          <View style={{ marginBottom: 4 }}>
-            <Text style={styles.sectionTitle}>Cancellations</Text>
-            {notices.map((n) => (
-              <View key={n.id} style={styles.noticeCard}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.noticeText} numberOfLines={2}>
-                    {n.cancelled_by_username ?? n.counterpart_username ?? 'Someone'}
-                    {n.trip.role === 'driver' ? ' (your driver)' : ' (a rider)'} cancelled
-                    {n.message ? `: “${n.message}”` : '.'}
-                  </Text>
-                </View>
-                <Pressable onPress={() => dismissNotice(n.id)} hitSlop={8} style={styles.removeBtn}>
-                  <Text style={styles.removeText}>✕</Text>
-                </Pressable>
-              </View>
-            ))}
-          </View>
-        )}
-
-        {incoming.length > 0 && (
-          <View style={{ marginBottom: 4 }}>
-            <Text style={styles.sectionTitle}>Ride requests ({incoming.length})</Text>
-            {incoming.map((r) => (
-              <RequestCard
-                key={r.id}
-                request={r}
-                busy={respondingId === r.id}
-                onRespond={(d) => respondToRequest(r.id, d)}
-                onOpen={() => setDetail({ kind: 'request', request: r })}
-              />
-            ))}
-          </View>
-        )}
-
-        {editNotices.length > 0 && (
-          <View style={{ marginBottom: 4 }}>
-            {editNotices.map((n) => (
-              <View key={n.request_id} style={styles.editNoticeCard}>
-                <View style={{ flex: 1 }}>
-                  <Text style={styles.editNoticeText} numberOfLines={2}>
-                    {n.counterpart_username ?? 'Someone'} changed their event — your ride's details may have moved.
-                  </Text>
-                </View>
-                <Pressable onPress={() => dismissEditNoticeHandler(n.request_id)} hitSlop={8} style={styles.removeBtn}>
-                  <Text style={styles.removeText}>✕</Text>
-                </Pressable>
-              </View>
-            ))}
           </View>
         )}
 
@@ -3657,106 +3636,80 @@ export default function App() {
           </View>
         )}
 
-        {initLoading ? (
+        {eventInvites.length > 0 && (
+          <View style={{ marginBottom: 4 }}>
+            <Text style={styles.sectionTitle}>Invited by friends</Text>
+            {eventInvites.map((inv) => (
+              <View key={inv.group_event.id} style={styles.inviteCardGe}>
+                <Text style={styles.inviteCardGeTitle} numberOfLines={1}>
+                  {inv.group_event.title || inv.group_event.destination.label || 'An event'}
+                </Text>
+                <Text style={styles.inviteCardGeSub} numberOfLines={2}>
+                  {inv.from_username ?? 'A friend'} invited you · 🏁 {inv.group_event.destination.label}
+                </Text>
+                <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                  <Pressable onPress={() => declineEventInvite(inv)} style={styles.drivePromptNo}>
+                    <Text style={styles.drivePromptNoText}>Decline</Text>
+                  </Pressable>
+                  <Pressable onPress={() => setAcceptingInvite(inv)} style={styles.drivePromptYes}>
+                    <Text style={styles.drivePromptYesText}>Join ›</Text>
+                  </Pressable>
+                </View>
+              </View>
+            ))}
+          </View>
+        )}
+
+        {groupEventsLoading && groupEvents.length === 0 ? (
           <ActivityIndicator style={{ marginTop: 24 }} />
-        ) : events.length === 0 ? (
+        ) : groupEvents.length === 0 ? (
           <View style={styles.empty}>
             <Text style={styles.emptyTitle}>No events yet</Text>
             <Text style={styles.emptyBody}>
-              Add an event (school, practice…) as a rider or driver, then share or redeem an invite code to connect.
+              Create an event (school, practice…), share it to friends or a group, and the
+              app decides who drives each day based on everyone's schedule.
             </Text>
-            <Pressable onPress={() => openForm()} style={styles.button}>
+            <Pressable onPress={openCreateEvent} style={styles.button}>
               <Text style={styles.buttonText}>+ Add your first event</Text>
             </Pressable>
           </View>
         ) : (
           <>
             <Text style={styles.sectionTitle}>Your events</Text>
-            {groupEventsByConfirmation(activeEvents).map((group) => (
-              <View key={group.label} style={{ marginBottom: 4 }}>
-                <Text style={[styles.agendaDayLabel, { color: group.color }]}>{group.label}</Text>
-                {group.events.map((e) => (
-                  <View key={e.id}>
-                    <EventRow
-                      event={e}
-                      selected={e.id === selectedId}
-                      changed={changedEvents[e.id] ?? 0}
-                      onSelect={() => setSelectedId(e.id)}
-                      onDetails={() => openDetails(e)}
-                      onRemove={() => removeEvent(e.id)}
-                    />
-                    {isConfirmedEvent(e) && e.your_carpool && (
-                      <ConfirmedSummary carpool={e.your_carpool} meId={e.trip.id} />
-                    )}
-                  </View>
-                ))}
-              </View>
-            ))}
-
-            {/* This "what's next" panel is about whether a full carpool
-                exists yet (selCarpool), NOT whether the event itself reads
-                as "Confirmed" — a driver's own event is confirmed the
-                moment they create it (see isConfirmedEvent), but they still
-                want this "waiting for riders" info until someone's actually
-                accepted, so it's gated on the carpool directly. */}
-            {selected && !selCarpool && (() => {
-              const isRider = selected.trip.role === 'rider';
-              const reqStatus = selected.request_status;
-              const waiting = isRider && reqStatus === 'pending';
-              const declined = isRider && reqStatus === 'declined';
-              const choosing = isRider && !reqStatus;
-              const driverName = selected.driver_username ?? 'the driver';
+            {groupEvents.map((ge) => {
+              const joined = ge.participants.filter((p) => p.status === 'joined').length;
+              const mine = ge.participants.find((p) => p.owner === ownerId && p.status === 'joined');
+              const isSel = ge.id === selectedGeId;
               return (
-                <View style={{ marginTop: 8 }}>
-                  {waiting ? (
-                    (() => {
-                      const pendingCount = selected.outgoing_requests.filter((o) => o.status === 'pending').length;
-                      return (
-                        <>
-                          <View style={styles.waiting}>
-                            <Text style={styles.waitingTitle}>
-                              {pendingCount > 1
-                                ? `⏳ Waiting on ${pendingCount} drivers`
-                                : `⏳ Waiting for ${driverName} to accept`}
-                            </Text>
-                            <Text style={styles.waitingBody}>
-                              {pendingCount > 1
-                                ? "Whoever accepts first gives you the ride — the other requests are dropped automatically."
-                                : `We sent your request to ${driverName}. You'll see the full carpool here once they accept.`}
-                            </Text>
-                          </View>
-                          {/* Asking another driver, or choosing one for the first
-                              time, is now an unambiguous action on THIS event's
-                              OWN row above (and inside its detail sheet) — no
-                              button duplicated here, since with several rider
-                              events a shared button at the bottom of the screen
-                              couldn't say which one it would act on. */}
-                        </>
-                      );
-                    })()
-                  ) : choosing || declined ? null : (
-                    <View style={styles.noMatch}>
-                      <Text style={styles.noMatchTitle}>
-                        {isRider ? 'No match yet' : 'Waiting for riders'}
-                      </Text>
-                      <Text style={styles.noMatchBody}>
-                        {!isRider
-                          ? `Riders heading to ${selected.trip.destination.label} will ask you for a seat once you share your invite code with them — their requests appear at the top of this screen.`
-                          : 'Ask your driver for their invite code to connect.'}
-                      </Text>
-                      {/* Driver's "Find riders to invite" is now on the event's
-                          OWN row above, for the same multi-event reason. */}
-                    </View>
-                  )}
-                </View>
+                <Pressable
+                  key={ge.id}
+                  onPress={() => setSelectedGeId(ge.id)}
+                  style={[styles.geRow, isSel && styles.geRowOn]}
+                >
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.geName} numberOfLines={1}>
+                      {ge.title || ge.destination.label || 'Group event'}
+                    </Text>
+                    <Text style={styles.geMeta} numberOfLines={1}>
+                      {ge.days.length > 0 ? `Repeats ${ge.days.map((d) => DAY_NAMES[d]).join(', ')}` : 'One-time'}
+                      {' · '}{joined} famil{joined === 1 ? 'y' : 'ies'}
+                      {mine?.can_drive ? ' · you could drive' : ''}
+                    </Text>
+                  </View>
+                  <Pressable onPress={() => setGeDetailId(ge.id)} hitSlop={8}>
+                    <Text style={styles.geDetailsLink}>Details ›</Text>
+                  </Pressable>
+                </Pressable>
               );
-            })()}
-            {pastEvents.length > 0 && (
-              <Pressable onPress={() => setHistoryOpen(true)} style={[styles.historyLink, { marginTop: 20 }]}>
-                <Text style={styles.historyLinkText}>
-                  📜 {pastEvents.length} past event{pastEvents.length > 1 ? 's' : ''} — view history ›
+            })}
+            {selectedGeId && geMapCarpools.length === 0 && (
+              <View style={styles.noMatch}>
+                <Text style={styles.noMatchTitle}>No assignment yet</Text>
+                <Text style={styles.noMatchBody}>
+                  Open Details and tap "Propose who drives" once everyone's joined — the app
+                  picks drivers from whoever marked they can drive.
                 </Text>
-              </Pressable>
+              </View>
             )}
           </>
         )}
@@ -3899,6 +3852,57 @@ export default function App() {
         onRemoveAll={removeAllPastEvents}
         onClose={() => setHistoryOpen(false)}
       />
+
+      {createOpen && ownerId && (
+        <GroupEventForm
+          owner={ownerId}
+          mode="create"
+          friends={friends}
+          groups={groups}
+          onClose={() => setCreateOpen(false)}
+          onDone={(ge) => { upsertGroupEvent(ge); setCreateOpen(false); setSelectedGeId(ge.id); }}
+        />
+      )}
+      {joinOpen && ownerId && (
+        <GroupEventForm
+          owner={ownerId}
+          mode="join"
+          onClose={() => setJoinOpen(false)}
+          onDone={(ge) => { upsertGroupEvent(ge); setJoinOpen(false); setSelectedGeId(ge.id); }}
+        />
+      )}
+      {acceptingInvite && ownerId && (
+        <GroupEventForm
+          owner={ownerId}
+          mode="invite"
+          inviteEvent={acceptingInvite.group_event}
+          onClose={() => setAcceptingInvite(null)}
+          onDone={(ge) => {
+            upsertGroupEvent(ge);
+            setEventInvites((cur) => cur.filter((i) => i.group_event.id !== ge.id));
+            setAcceptingInvite(null);
+            setSelectedGeId(ge.id);
+          }}
+        />
+      )}
+      {liveGeDetail && ownerId && (
+        <GroupEventDetail
+          event={liveGeDetail}
+          meId={ownerId}
+          onClose={() => setGeDetailId(null)}
+          onEditMine={() => setGeEditing(liveGeDetail)}
+          onLeave={async () => { await doLeaveGroupEvent(liveGeDetail.id); setGeDetailId(null); }}
+        />
+      )}
+      {geEditing && ownerId && (
+        <EditParticipationModal
+          owner={ownerId}
+          event={geEditing}
+          mine={geEditing.participants.find((p) => p.owner === ownerId)!}
+          onClose={() => setGeEditing(null)}
+          onSaved={(ge) => { upsertGroupEvent(ge); setGeEditing(null); }}
+        />
+      )}
 
       {formVisible && ownerId && (
         <AddTripForm
@@ -4300,6 +4304,23 @@ const styles = StyleSheet.create({
     borderRadius: 10, paddingVertical: 8, alignItems: 'center',
   },
   drivePromptNoText: { color: '#334155', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+
+  // Unified main-screen event rows (group events) + friend-invite cards.
+  geRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    backgroundColor: '#fff', borderRadius: 14, padding: 14, marginBottom: 8,
+    borderWidth: 1, borderColor: '#e2e8f0',
+  },
+  geRowOn: { borderColor: '#3B6FF0', backgroundColor: '#eff6ff' },
+  geName: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
+  geMeta: { fontSize: 12, color: '#64748b', marginTop: 2 },
+  geDetailsLink: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  inviteCardGe: {
+    backgroundColor: '#eef2ff', borderRadius: 14, padding: 14, marginBottom: 8,
+    borderWidth: 1, borderColor: '#c7d2fe',
+  },
+  inviteCardGeTitle: { fontSize: 15, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#3730a3' },
+  inviteCardGeSub: { fontSize: 13, color: '#4338ca', marginTop: 2 },
 
   // Deliberately neutral, not green — this is a plain question ("is it done
   // for you too?"), not good news to celebrate; the one green accent is the

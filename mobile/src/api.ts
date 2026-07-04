@@ -19,6 +19,7 @@ import {
   ChatThread,
   DoneConfirmation,
   EditNotice,
+  EventInvite,
   EventOut,
   Friend,
   Group,
@@ -305,6 +306,28 @@ export async function unskipOccurrence(owner: string, groupEventId: string, occD
   if (!res.ok) throw new Error(`That didn't work (${res.status})`);
   return (await res.json()) as ProposeResult;
 }
+
+/** Share an event straight to chosen friends — each gets a pending invite. */
+export const inviteFriendsToEvent = (owner: string, groupEventId: string, toOwners: string[]) =>
+  postJson<{ invited: number }>(`/group-events/${encodeURIComponent(groupEventId)}/invite`, {
+    owner, to_owners: toOwners,
+  });
+
+/** Event invites waiting on MY decision, each with a full event preview. */
+export async function listEventInvites(owner: string): Promise<EventInvite[]> {
+  const res = await fetch(`${BASE_URL}/group-events/invites?owner=${encodeURIComponent(owner)}`);
+  if (!res.ok) throw new Error(`Loading invites failed (${res.status})`);
+  return ((await res.json()) as { invites: EventInvite[] }).invites;
+}
+
+/** Decide a pending event invite. Accepting requires your own participation
+ * and returns the joined event; declining returns null. */
+export const respondEventInvite = (
+  owner: string, groupEventId: string, decision: 'accept' | 'decline', participant?: ParticipantIn,
+) =>
+  postJson<GroupEvent | null>(`/group-events/${encodeURIComponent(groupEventId)}/invite/respond`, {
+    owner, decision, participant: participant ?? null,
+  });
 
 /** Answer "can you drive that day?" for one occurrence — re-solves that
  * date's assignment on the server, since the answer can change who drives. */

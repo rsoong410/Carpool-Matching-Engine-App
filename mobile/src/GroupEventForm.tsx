@@ -17,9 +17,9 @@
 import { useEffect, useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, redeemGroupEvent } from './api';
+import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, redeemGroupEvent, respondEventInvite } from './api';
 import { DAY_NAMES } from './theme';
-import { GroupEvent, Location, ParticipantIn } from './types';
+import { Friend, Group, GroupEvent, Location, ParticipantIn } from './types';
 
 /** Debounced address suggestions — re-query ~400ms after typing stops. Same
  * idea as AddTripForm's private useSuggestions, kept local here rather than
@@ -171,12 +171,24 @@ export function GroupEventForm({
   owner,
   mode,
   groupId = null,
+  friends = [],
+  groups = [],
+  inviteEvent = null,
   onDone,
   onClose,
 }: {
   owner: string;
-  mode: 'create' | 'join';
+  // 'create' a new event, 'join' one by code, or accept a friend's 'invite'
+  // (the invite row is the authorization — no code, no spine to fill in,
+  // just your own participation).
+  mode: 'create' | 'join' | 'invite';
   groupId?: string | null;
+  // For the Share step (create mode): the creator's friends (multi-select
+  // direct invites) and groups (post the event to one). Empty lists just
+  // leave "share the code later" as the only option.
+  friends?: Friend[];
+  groups?: Group[];
+  inviteEvent?: GroupEvent | null;  // required when mode === 'invite'
   onDone: (ge: GroupEvent) => void;
   onClose: () => void;
 }) {
@@ -186,7 +198,14 @@ export function GroupEventForm({
   const [dest, setDest] = useState<Location | null>(null);
   const [days, setDays] = useState<number[]>([]);
   const [twoWay, setTwoWay] = useState(false);
-  const [dateStr, setDateStr] = useState(todayPlus1());
+  const [dateStr, setDateStr] = useState(() => {
+    if (inviteEvent) {
+      // Times the invitee types must land on the EVENT's date, not tomorrow.
+      const iso = inviteEvent.out_arrival_earliest;
+      return `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}/${iso.slice(0, 4)}`;
+    }
+    return todayPlus1();
+  });
   const [arrEarliest, setArrEarliest] = useState('');
   const [arrLatest, setArrLatest] = useState('');
   const [retPickupEarliest, setRetPickupEarliest] = useState('');
@@ -206,6 +225,16 @@ export function GroupEventForm({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // Create mode is a 3-page flow: describe -> share -> review. Join mode
+  // stays a single page (there's nothing to share when you're the joiner).
+  const [page, setPage] = useState<'form' | 'share' | 'review'>('form');
+  const [inviteeOwners, setInviteeOwners] = useState<string[]>([]);
+  const [shareGroupId, setShareGroupId] = useState<string | null>(groupId);
+
+  function toggleInvitee(owner_: string) {
+    setInviteeOwners((cur) => (cur.includes(owner_) ? cur.filter((o) => o !== owner_) : [...cur, owner_]));
+  }
+
   function toggleDay(d: number) {
     setDays((cur) => (cur.includes(d) ? cur.filter((x) => x !== d) : [...cur, d]));
   }
@@ -214,7 +243,10 @@ export function GroupEventForm({
     if (!home) { setError('Set your home address'); return null; }
     const p: ParticipantIn = {
       origin: home, can_drive: canDrive, seats: canDrive ? Math.max(1, parseInt(seats, 10) || 1) : 1,
-      join_outbound: joinOutbound, join_return: mode === 'create' ? (twoWay && joinReturn) : joinReturn,
+      join_outbound: joinOutbound,
+      join_return: mode === 'create' ? (twoWay && joinReturn)
+        : mode === 'invite' ? (!!inviteEvent?.two_way && joinReturn)
+        : joinReturn,
     };
     if (p.join_outbound) {
       const oe = toIso(dateStr, outEarliest);
@@ -233,28 +265,49 @@ export function GroupEventForm({
     return p;
   }
 
-  async function submitCreate() {
+  /** Everything the create call needs, validated — or null (with the error
+   * already set) if a field isn't usable yet. Shared by the form->share
+   * advance (validate early, before the user leaves the page with the
+   * fields on it) and the final submit. */
+  function buildCreateBody(): CreateGroupEventInput | null {
     setError(null);
-    if (!dest) { setError('Search and choose a destination'); return; }
+    if (!dest) { setError('Search and choose a destination'); return null; }
     const arrE = toIso(dateStr, arrEarliest);
     const arrL = toIso(dateStr, arrLatest);
-    if (!arrE || !arrL) { setError('Enter a valid arrival time range'); return; }
+    if (!arrE || !arrL) { setError('Enter a valid arrival time range'); return null; }
     const participant = buildParticipant();
-    if (!participant) return;
+    if (!participant) return null;
     const body: CreateGroupEventInput = {
-      owner, group_id: groupId, title: title.trim() || null, destination: dest, days,
+      owner, group_id: shareGroupId, title: title.trim() || null, destination: dest, days,
       two_way: twoWay, out_arrival_earliest: arrE, out_arrival_latest: arrL, participant,
     };
     if (twoWay) {
       const rpE = toIso(dateStr, retPickupEarliest);
       const rpL = toIso(dateStr, retPickupLatest);
-      if (!rpE || !rpL) { setError('Enter a valid return departure time range'); return; }
+      if (!rpE || !rpL) { setError('Enter a valid return departure time range'); return null; }
       body.ret_pickup_earliest = rpE;
       body.ret_pickup_latest = rpL;
     }
+    return body;
+  }
+
+  function advanceToShare() {
+    if (buildCreateBody() === null) return;
+    setPage('share');
+  }
+
+  async function submitCreate() {
+    const body = buildCreateBody();
+    if (body === null) { setPage('form'); return; }
     setSubmitting(true);
     try {
-      onDone(await createGroupEvent(body));
+      const ge = await createGroupEvent(body);
+      if (inviteeOwners.length > 0) {
+        // Best-effort: the event exists either way; a failed invite batch
+        // shouldn't look like a failed create.
+        try { await inviteFriendsToEvent(owner, ge.id, inviteeOwners); } catch { /* shown as no invite */ }
+      }
+      onDone(ge);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -277,14 +330,141 @@ export function GroupEventForm({
     }
   }
 
+  async function submitInvite() {
+    setError(null);
+    if (!inviteEvent) return;
+    const participant = buildParticipant();
+    if (!participant) return;
+    setSubmitting(true);
+    try {
+      const ge = await respondEventInvite(owner, inviteEvent.id, 'accept', participant);
+      if (ge) onDone(ge);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   return (
     <Modal visible animationType="slide" onRequestClose={onClose}>
       <View style={styles.screen}>
         <View style={styles.handleRow}>
-          <Text style={styles.title}>{mode === 'create' ? 'New group event' : 'Join with a code'}</Text>
+          <Text style={styles.title}>
+            {mode === 'join' ? 'Join with a code'
+              : mode === 'invite' ? 'Join this event'
+              : page === 'form' ? 'New event'
+              : page === 'share' ? 'Share it'
+              : 'Review'}
+          </Text>
           <Pressable onPress={onClose} hitSlop={10}><Text style={styles.close}>Cancel</Text></Pressable>
         </View>
         <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+          {mode === 'create' && page === 'share' && (
+            <>
+              <Text style={styles.shareIntro}>
+                Who should see this event? Pick friends to invite directly, post it to one
+                of your groups, or just share the invite code afterward.
+              </Text>
+              {friends.length > 0 && (
+                <>
+                  <Text style={styles.sectionLabel}>Invite friends directly</Text>
+                  {friends.map((f) => (
+                    <Pressable key={f.owner} style={[styles.checkRow, { marginTop: 8 }]} onPress={() => toggleInvitee(f.owner)}>
+                      <Text style={styles.checkbox}>{inviteeOwners.includes(f.owner) ? '☑' : '☐'}</Text>
+                      <Text style={styles.checkLabel}>{f.username ?? 'Someone'}</Text>
+                    </Pressable>
+                  ))}
+                </>
+              )}
+              {groups.length > 0 && (
+                <>
+                  <Text style={styles.sectionLabel}>Post to a group</Text>
+                  <Pressable style={[styles.checkRow, { marginTop: 8 }]} onPress={() => setShareGroupId(null)}>
+                    <Text style={styles.checkbox}>{shareGroupId === null ? '◉' : '○'}</Text>
+                    <Text style={styles.checkLabel}>No group — invite code / friends only</Text>
+                  </Pressable>
+                  {groups.map((g) => (
+                    <Pressable key={g.id} style={[styles.checkRow, { marginTop: 8 }]} onPress={() => setShareGroupId(g.id)}>
+                      <Text style={styles.checkbox}>{shareGroupId === g.id ? '◉' : '○'}</Text>
+                      <Text style={styles.checkLabel}>{g.name}</Text>
+                    </Pressable>
+                  ))}
+                </>
+              )}
+              {friends.length === 0 && groups.length === 0 && (
+                <Text style={styles.shareIntro}>
+                  No friends or groups yet — the event still gets an invite code you can
+                  share any way you like.
+                </Text>
+              )}
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 20 }}>
+                <Pressable onPress={() => setPage('form')} style={[styles.backBtn, { flex: 1 }]}>
+                  <Text style={styles.backBtnText}>‹ Back</Text>
+                </Pressable>
+                <Pressable onPress={() => setPage('review')} style={[styles.submitBtn, { flex: 2, marginTop: 0 }]}>
+                  <Text style={styles.submitBtnText}>Review ›</Text>
+                </Pressable>
+              </View>
+            </>
+          )}
+          {mode === 'create' && page === 'review' && (
+            <>
+              <View style={styles.reviewCard}>
+                <Text style={styles.reviewTitle}>{title.trim() || dest?.label || 'New event'}</Text>
+                <Text style={styles.reviewLine}>🏁 {dest?.label ?? '—'}</Text>
+                <Text style={styles.reviewLine}>
+                  📅 {dateStr}{days.length > 0 ? ` · repeats ${days.map((d) => DAY_NAMES[d]).join(', ')}` : ' · one-time'}
+                </Text>
+                <Text style={styles.reviewLine}>Arrive {arrEarliest || '—'}–{arrLatest || '—'}</Text>
+                {twoWay && <Text style={styles.reviewLine}>Return: leave {retPickupEarliest || '—'}–{retPickupLatest || '—'}</Text>}
+                <Text style={styles.reviewLine}>
+                  🏠 {home?.label || '—'} · {canDrive ? `could drive (${seats} seats)` : "can't drive"}
+                </Text>
+                <Text style={styles.reviewLine}>
+                  {shareGroupId
+                    ? `👪 Posted to ${groups.find((g) => g.id === shareGroupId)?.name ?? 'a group'}`
+                    : '👪 Not posted to a group'}
+                  {inviteeOwners.length > 0 ? ` · ✉ ${inviteeOwners.length} friend${inviteeOwners.length === 1 ? '' : 's'} invited` : ''}
+                </Text>
+              </View>
+              {error && <Text style={styles.error}>{error}</Text>}
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 20 }}>
+                <Pressable onPress={() => setPage('share')} style={[styles.backBtn, { flex: 1 }]}>
+                  <Text style={styles.backBtnText}>‹ Back</Text>
+                </Pressable>
+                <Pressable
+                  onPress={submitCreate}
+                  disabled={submitting}
+                  style={[styles.submitBtn, { flex: 2, marginTop: 0 }, submitting && { opacity: 0.6 }]}
+                >
+                  {submitting ? <ActivityIndicator color="#fff" /> : (
+                    <Text style={styles.submitBtnText}>Create event</Text>
+                  )}
+                </Pressable>
+              </View>
+            </>
+          )}
+          {(mode !== 'create' || page === 'form') && (
+            <>
+          {mode === 'invite' && inviteEvent && (
+            <View style={styles.reviewCard}>
+              <Text style={styles.reviewTitle}>
+                {inviteEvent.title || inviteEvent.destination.label || 'Group event'}
+              </Text>
+              <Text style={styles.reviewLine}>🏁 {inviteEvent.destination.label}</Text>
+              <Text style={styles.reviewLine}>
+                {inviteEvent.days.length > 0
+                  ? `Repeats ${inviteEvent.days.map((d) => DAY_NAMES[d]).join(', ')}`
+                  : `On ${dateStr}`}
+                {inviteEvent.two_way ? ' · two-way' : ''}
+              </Text>
+              <Text style={styles.reviewLine}>
+                {inviteEvent.participants.filter((p) => p.status === 'joined').length} famil
+                {inviteEvent.participants.filter((p) => p.status === 'joined').length === 1 ? 'y' : 'ies'} joined
+              </Text>
+            </View>
+          )}
           {mode === 'join' && (
             <View style={{ marginTop: 4 }}>
               <Text style={styles.label}>Invite code</Text>
@@ -334,18 +514,20 @@ export function GroupEventForm({
             canDrive={canDrive} setCanDrive={setCanDrive} seats={seats} setSeats={setSeats}
             joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
             joinReturn={joinReturn} setJoinReturn={setJoinReturn}
-            showReturn={mode === 'create' ? twoWay : true}
+            showReturn={mode === 'create' ? twoWay : mode === 'invite' ? !!inviteEvent?.two_way : true}
           />
           {error && <Text style={styles.error}>{error}</Text>}
           <Pressable
-            onPress={mode === 'create' ? submitCreate : submitJoin}
+            onPress={mode === 'create' ? advanceToShare : mode === 'invite' ? submitInvite : submitJoin}
             disabled={submitting}
             style={[styles.submitBtn, submitting && { opacity: 0.6 }]}
           >
             {submitting ? <ActivityIndicator color="#fff" /> : (
-              <Text style={styles.submitBtnText}>{mode === 'create' ? 'Create event' : 'Join event'}</Text>
+              <Text style={styles.submitBtnText}>{mode === 'create' ? 'Continue ›' : 'Join event'}</Text>
             )}
           </Pressable>
+            </>
+          )}
         </ScrollView>
       </View>
     </Modal>
@@ -383,4 +565,16 @@ const styles = StyleSheet.create({
   error: { color: '#dc2626', fontSize: 13, marginTop: 12 },
   submitBtn: { backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 14, alignItems: 'center', marginTop: 20 },
   submitBtnText: { color: '#fff', fontSize: 16, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  backBtn: {
+    borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 12,
+    paddingVertical: 14, alignItems: 'center', backgroundColor: '#fff',
+  },
+  backBtnText: { color: '#334155', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  shareIntro: { fontSize: 14, color: '#475569', marginTop: 6, lineHeight: 20 },
+  reviewCard: {
+    backgroundColor: '#eef2ff', borderRadius: 14, padding: 16,
+    borderWidth: 1, borderColor: '#c7d2fe', marginTop: 6,
+  },
+  reviewTitle: { fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#3730a3', marginBottom: 6 },
+  reviewLine: { fontSize: 14, color: '#4338ca', marginTop: 3, lineHeight: 20 },
 });
