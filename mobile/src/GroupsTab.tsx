@@ -337,7 +337,7 @@ export function GroupsTab({
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#fff', paddingHorizontal: 16, paddingTop: 16 },
+  screen: { flex: 1, backgroundColor: '#f7f8fc', paddingHorizontal: 16, paddingTop: 16 },
   title: { fontSize: 22, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 12 },
   handleRow: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',

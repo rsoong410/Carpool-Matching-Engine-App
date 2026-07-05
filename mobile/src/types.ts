@@ -199,8 +199,8 @@ export interface ParticipantIn {
 
 /** What ONE person brings to a group event — never a pre-declared role,
  * just their own constraints. The algorithm (not the person) decides who
- * actually drives (see GroupEvent's doc comment). `out_pickup_*` is required
- * to join the outbound leg, `ret_arrival_*` to join the return leg. */
+ * actually drives (see GroupEvent's doc comment). `out_earliest_leave` is
+ * required to join the outbound leg, `ret_home_by` the return leg. */
 export interface Participant {
   id: string;
   owner: string;
@@ -226,7 +226,7 @@ export interface Participant {
  * proposes who drives once enough people have joined. `group_id` is
  * optional — an ad-hoc, code-shared group event needs no group at all. */
 /** One family's per-date drive answer: 'yes'/'no' override the static
- * can_drive for that occurrence; 'unsure' means "ask me again the day
+ * that leg's can-drive for the occurrence; 'unsure' means "ask me again the day
  * before" (and is treated as a no when the solver runs for that date). */
 export interface AvailabilityEntry {
   owner: string;

@@ -141,3 +141,21 @@ export function avatarColor(name: string): string {
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
   return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
 }
+
+/** Design tokens (Life360-inspired): one background, white cards with a
+ * 16px radius, a single blue accent, consistent section headers. New UI
+ * should compose these instead of restating hex codes. */
+export const UI = {
+  bg: '#f7f8fc',
+  card: '#ffffff',
+  cardBorder: '#e2e8f0',
+  accent: '#3B6FF0',
+  accentSoft: '#eff6ff',
+  textPrimary: '#0f172a',
+  textSecondary: '#64748b',
+  muted: '#94a3b8',
+  danger: '#dc2626',
+  success: '#16a34a',
+  warning: '#d97706',
+  radius: 16,
+} as const;
