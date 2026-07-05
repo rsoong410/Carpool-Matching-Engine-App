@@ -14,8 +14,9 @@
  * polish item, not required for this phase.
  */
 
-import { useEffect, useState } from 'react';
-import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { useEffect, useRef, useState } from 'react';
+import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, redeemGroupEvent, respondEventInvite } from './api';
 import { DAY_NAMES } from './theme';
@@ -39,15 +40,23 @@ function useSuggestions(query: string): GeocodeResult[] {
 }
 
 function AddressField({
-  label, query, onQuery, picked, onPick,
+  label, query, onQuery, picked, onPick, recents = [], invalid = false,
 }: {
   label: string;
   query: string;
   onQuery: (s: string) => void;
   picked: Location | null;
   onPick: (loc: Location) => void;
+  // Previously used places, shown above the live geocode results (and on
+  // their own before the user has typed anything) — one tap re-picks them.
+  recents?: Location[];
+  invalid?: boolean;
 }) {
   const suggestions = useSuggestions(picked ? '' : query);
+  const q = query.trim().toLowerCase();
+  const matchingRecents = picked ? [] : recents.filter(
+    (r) => !q || (r.label ?? '').toLowerCase().includes(q),
+  );
   return (
     <View style={{ marginTop: 10 }}>
       <Text style={styles.label}>{label}</Text>
@@ -58,20 +67,55 @@ function AddressField({
         </Pressable>
       ) : (
         <>
-          <TextInput style={styles.input} placeholder="Search address…" value={query} onChangeText={onQuery} />
+          <TextInput
+            style={[styles.input, invalid && styles.inputInvalid]}
+            placeholder="Search address…" value={query} onChangeText={onQuery}
+          />
+          {matchingRecents.map((r, i) => (
+            <Pressable
+              key={`recent-${i}`}
+              style={styles.suggestion}
+              onPress={() => { onPick(r); onQuery(''); }}
+            >
+              <Text numberOfLines={1}>🕘 {r.label}</Text>
+            </Pressable>
+          ))}
           {suggestions.map((s, i) => (
             <Pressable
               key={i}
               style={styles.suggestion}
               onPress={() => { onPick({ lat: s.lat, lng: s.lng, label: s.label }); onQuery(''); }}
             >
-              <Text numberOfLines={1}>{s.label}</Text>
+              <Text numberOfLines={1}>📍 {s.label}</Text>
             </Pressable>
           ))}
         </>
       )}
     </View>
   );
+}
+
+/** Everything a half-finished create form needs to be reopened later —
+ * plain JSON so it round-trips through AsyncStorage untouched. */
+export interface GroupEventDraft {
+  savedAt: string;
+  title: string;
+  dest: Location | null;
+  days: number[];
+  twoWay: boolean;
+  dateStr: string;
+  arriveBy: TimeInput;
+  leaveThereAt: TimeInput;
+  home: Location | null;
+  earliestLeave: TimeInput;
+  homeBy: TimeInput;
+  canDriveOut: boolean;
+  canDriveRet: boolean;
+  seats: string;
+  joinOutbound: boolean;
+  joinReturn: boolean;
+  retSame: boolean;
+  retDest: Location | null;
 }
 
 export function todayPlus1(): string {
@@ -187,6 +231,8 @@ export function GroupEventForm({
   friends = [],
   groups = [],
   inviteEvent = null,
+  prefillHome = null,
+  initialDraft = null,
   onDone,
   onClose,
 }: {
@@ -202,38 +248,102 @@ export function GroupEventForm({
   friends?: Friend[];
   groups?: Group[];
   inviteEvent?: GroupEvent | null;  // required when mode === 'invite'
+  // The account's saved home — prefilled so most people never type it.
+  prefillHome?: Location | null;
+  // Reopen a saved draft (create mode) exactly where the user left off.
+  initialDraft?: GroupEventDraft | null;
+  // Called with a draft to save when the user cancels a dirty create form
+  // and chooses "Save draft"; null = just close (nothing worth keeping, or
+  // they chose Discard).
+  onClose: (draft?: GroupEventDraft | null) => void;
   onDone: (ge: GroupEvent) => void;
-  onClose: () => void;
 }) {
+  const d0 = initialDraft;
   const [code, setCode] = useState('');
-  const [title, setTitle] = useState('');
+  const [title, setTitle] = useState(d0?.title ?? '');
   const [destQuery, setDestQuery] = useState('');
-  const [dest, setDest] = useState<Location | null>(null);
-  const [days, setDays] = useState<number[]>([]);
-  const [twoWay, setTwoWay] = useState(false);
+  const [dest, setDest] = useState<Location | null>(d0?.dest ?? null);
+  const [days, setDays] = useState<number[]>(d0?.days ?? []);
+  const [twoWay, setTwoWay] = useState(d0?.twoWay ?? false);
   const [dateStr, setDateStr] = useState(() => {
     if (inviteEvent) {
       // Times the invitee types must land on the EVENT's date, not tomorrow.
       const iso = inviteEvent.out_arrive_by;
       return `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}/${iso.slice(0, 4)}`;
     }
-    return todayPlus1();
+    return d0?.dateStr ?? todayPlus1();
   });
-  const [arriveBy, setArriveBy] = useState<TimeInput>(EMPTY_TIME);
-  const [leaveThereAt, setLeaveThereAt] = useState<TimeInput>({ ...EMPTY_TIME, ap: 'PM' });
+  const [arriveBy, setArriveBy] = useState<TimeInput>(d0?.arriveBy ?? EMPTY_TIME);
+  const [leaveThereAt, setLeaveThereAt] = useState<TimeInput>(d0?.leaveThereAt ?? { ...EMPTY_TIME, ap: 'PM' });
 
   const [homeQuery, setHomeQuery] = useState('');
-  const [home, setHome] = useState<Location | null>(null);
-  const [earliestLeave, setEarliestLeave] = useState<TimeInput>(EMPTY_TIME);
-  const [homeBy, setHomeBy] = useState<TimeInput>({ ...EMPTY_TIME, ap: 'PM' });
-  const [canDriveOut, setCanDriveOut] = useState(false);
-  const [canDriveRet, setCanDriveRet] = useState(false);
-  const [seats, setSeats] = useState('1');
-  const [joinOutbound, setJoinOutbound] = useState(true);
-  const [joinReturn, setJoinReturn] = useState(false);
-  const [retSame, setRetSame] = useState(true);
+  const [home, setHome] = useState<Location | null>(d0?.home ?? prefillHome);
+  const [earliestLeave, setEarliestLeave] = useState<TimeInput>(d0?.earliestLeave ?? EMPTY_TIME);
+  const [homeBy, setHomeBy] = useState<TimeInput>(d0?.homeBy ?? { ...EMPTY_TIME, ap: 'PM' });
+  const [canDriveOut, setCanDriveOut] = useState(d0?.canDriveOut ?? false);
+  const [canDriveRet, setCanDriveRet] = useState(d0?.canDriveRet ?? false);
+  const [seats, setSeats] = useState(d0?.seats ?? '1');
+  const [joinOutbound, setJoinOutbound] = useState(d0?.joinOutbound ?? true);
+  const [joinReturn, setJoinReturn] = useState(d0?.joinReturn ?? false);
+  const [retSame, setRetSame] = useState(d0?.retSame ?? true);
   const [retDestQuery, setRetDestQuery] = useState('');
-  const [retDest, setRetDest] = useState<Location | null>(null);
+  const [retDest, setRetDest] = useState<Location | null>(d0?.retDest ?? null);
+
+  // Field-level validation: which field blocked the last submit (red border)
+  // and where each field sits, so the screen can jump straight to it.
+  const [errorField, setErrorField] = useState<string | null>(null);
+  const fieldY = useRef<Record<string, number>>({});
+  const scrollRef = useRef<ScrollView>(null);
+  const onFieldLayout = (key: string) => (e: { nativeEvent: { layout: { y: number } } }) => {
+    fieldY.current[key] = e.nativeEvent.layout.y;
+  };
+  function flagField(key: string, message: string) {
+    setErrorField(key);
+    setError(message);
+    const y = fieldY.current[key];
+    if (y != null) scrollRef.current?.scrollTo({ y: Math.max(0, y - 12), animated: true });
+  }
+
+  // Destination recents: places this account picked before, one tap to
+  // re-pick. Loaded once; written through on every successful create.
+  const [destRecents, setDestRecents] = useState<Location[]>([]);
+  useEffect(() => {
+    AsyncStorage.getItem(`recents:dest:${owner}`)
+      .then((raw) => { if (raw) setDestRecents(JSON.parse(raw)); })
+      .catch(() => { /* fine — no recents */ });
+  }, [owner]);
+  async function rememberDestination(loc: Location) {
+    const next = [loc, ...destRecents.filter((r) => r.label !== loc.label)].slice(0, 8);
+    setDestRecents(next);
+    try { await AsyncStorage.setItem(`recents:dest:${owner}`, JSON.stringify(next)); } catch { /* fine */ }
+  }
+
+  function currentDraft(): GroupEventDraft {
+    return {
+      savedAt: new Date().toISOString(),
+      title, dest, days, twoWay, dateStr, arriveBy, leaveThereAt,
+      home, earliestLeave, homeBy, canDriveOut, canDriveRet, seats,
+      joinOutbound, joinReturn, retSame, retDest,
+    };
+  }
+
+  const isDirty = mode === 'create' && (
+    title.trim() !== '' || dest !== null || arriveBy.text !== '' || days.length > 0
+    || twoWay || earliestLeave.text !== ''
+  );
+
+  function requestClose() {
+    if (!isDirty) { onClose(null); return; }
+    Alert.alert(
+      'Save as draft?',
+      'Keep what you\'ve entered so far to finish later?',
+      [
+        { text: 'Keep editing', style: 'cancel' },
+        { text: 'Discard', style: 'destructive', onPress: () => onClose(null) },
+        { text: 'Save draft', onPress: () => onClose(currentDraft()) },
+      ],
+    );
+  }
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -253,7 +363,7 @@ export function GroupEventForm({
   }
 
   function buildParticipant(): ParticipantIn | null {
-    if (!home) { setError('Set your home address'); return null; }
+    if (!home) { flagField('home', 'Set your home address'); return null; }
     const joiningReturn = mode === 'create' ? (twoWay && joinReturn)
       : mode === 'invite' ? (!!inviteEvent?.two_way && joinReturn)
       : joinReturn;
@@ -268,15 +378,15 @@ export function GroupEventForm({
     };
     if (p.join_outbound) {
       const leave = timeInputToIso(dateStr, earliestLeave);
-      if (!leave) { setError('Enter the earliest time you can leave'); return null; }
+      if (!leave) { flagField('participation', 'Enter the earliest time you can leave'); return null; }
       p.out_earliest_leave = leave;
     }
     if (p.join_return) {
       const by = timeInputToIso(dateStr, homeBy);
-      if (!by) { setError('Enter the time you need to be home by'); return null; }
+      if (!by) { flagField('participation', 'Enter the time you need to be home by'); return null; }
       p.ret_home_by = by;
       if (!retSame) {
-        if (!retDest) { setError('Pick your drop-off address for the way back'); return null; }
+        if (!retDest) { flagField('participation', 'Pick your drop-off address for the way back'); return null; }
         p.ret_destination = retDest;
       }
     }
@@ -289,9 +399,10 @@ export function GroupEventForm({
    * fields on it) and the final submit. */
   function buildCreateBody(): CreateGroupEventInput | null {
     setError(null);
-    if (!dest) { setError('Search and choose a destination'); return null; }
+    setErrorField(null);
+    if (!dest) { flagField('dest', 'Search and choose a destination'); return null; }
     const arrive = timeInputToIso(dateStr, arriveBy);
-    if (!arrive) { setError('Enter the arrive-by time'); return null; }
+    if (!arrive) { flagField('arriveBy', 'Enter the arrive-by time'); return null; }
     const participant = buildParticipant();
     if (!participant) return null;
     const body: CreateGroupEventInput = {
@@ -300,7 +411,7 @@ export function GroupEventForm({
     };
     if (twoWay) {
       const leaveAt = timeInputToIso(dateStr, leaveThereAt);
-      if (!leaveAt) { setError('Enter the time the event lets out'); return null; }
+      if (!leaveAt) { flagField('leaveAt', 'Enter the time the event lets out'); return null; }
       body.ret_leave_at = leaveAt;
     }
     return body;
@@ -317,6 +428,7 @@ export function GroupEventForm({
     setSubmitting(true);
     try {
       const ge = await createGroupEvent(body);
+      if (body.destination) rememberDestination(body.destination);
       if (inviteeOwners.length > 0) {
         // Best-effort: the event exists either way; a failed invite batch
         // shouldn't look like a failed create.
@@ -324,7 +436,11 @@ export function GroupEventForm({
       }
       onDone(ge);
     } catch (e) {
+      // A server rejection must be SEEN: back to the form page, banner on
+      // top, scrolled into view — not a small line below the fold.
       setError(e instanceof Error ? e.message : String(e));
+      setPage('form');
+      scrollRef.current?.scrollTo({ y: 0, animated: true });
     } finally {
       setSubmitting(false);
     }
@@ -362,7 +478,7 @@ export function GroupEventForm({
   }
 
   return (
-    <Modal visible animationType="slide" onRequestClose={onClose}>
+    <Modal visible animationType="slide" onRequestClose={requestClose}>
       <View style={styles.screen}>
         <View style={styles.handleRow}>
           <Text style={styles.title}>
@@ -372,9 +488,14 @@ export function GroupEventForm({
               : page === 'share' ? 'Share it'
               : 'Review'}
           </Text>
-          <Pressable onPress={onClose} hitSlop={10}><Text style={styles.close}>Cancel</Text></Pressable>
+          <Pressable onPress={requestClose} hitSlop={10}><Text style={styles.close}>Cancel</Text></Pressable>
         </View>
-        <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+        <ScrollView ref={scrollRef} contentContainerStyle={{ paddingBottom: 32 }}>
+          {error && page === 'form' && (
+            <View style={styles.errorBanner}>
+              <Text style={styles.errorBannerText}>{error}</Text>
+            </View>
+          )}
           {mode === 'create' && page === 'share' && (
             <>
               <Text style={styles.shareIntro}>
@@ -506,7 +627,19 @@ export function GroupEventForm({
             <>
               <Text style={styles.label}>Title (optional)</Text>
               <TextInput style={styles.input} placeholder="e.g. Soccer practice carpool" value={title} onChangeText={setTitle} />
-              <AddressField label="🏁 Destination" query={destQuery} onQuery={setDestQuery} picked={dest} onPick={setDest} />
+              <View onLayout={onFieldLayout('dest')}>
+                <AddressField
+                  label="🏁 Destination" query={destQuery} onQuery={setDestQuery}
+                  picked={dest} onPick={setDest}
+                  recents={destRecents} invalid={errorField === 'dest'}
+                />
+              </View>
+              <View onLayout={onFieldLayout('home')}>
+                <AddressField
+                  label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
+                  picked={home} onPick={setHome} invalid={errorField === 'home'}
+                />
+              </View>
               <Text style={[styles.label, { marginTop: 12 }]}>Date</Text>
               <TextInput style={styles.input} placeholder="M/D/YYYY" value={dateStr} onChangeText={setDateStr} />
               <Text style={[styles.label, { marginTop: 4 }]}>Repeats (optional)</Text>
@@ -517,26 +650,37 @@ export function GroupEventForm({
                   </Pressable>
                 ))}
               </View>
-              <View style={{ marginTop: 12 }}>
-                <TimeField label="Everyone should arrive by" value={arriveBy} onChange={setArriveBy} />
+              <View style={{ marginTop: 12 }} onLayout={onFieldLayout('arriveBy')}>
+                <TimeField
+                  label="Everyone should arrive by" value={arriveBy} onChange={setArriveBy}
+                  invalid={errorField === 'arriveBy'}
+                />
               </View>
               <Pressable style={[styles.checkRow, { marginTop: 14 }]} onPress={() => setTwoWay(!twoWay)}>
                 <Text style={styles.checkbox}>{twoWay ? '☑' : '☐'}</Text>
                 <Text style={styles.checkLabel}>Two-way (also need a ride back)</Text>
               </Pressable>
               {twoWay && (
-                <View style={{ marginTop: 8 }}>
-                  <TimeField label="The event lets out at" value={leaveThereAt} onChange={setLeaveThereAt} />
+                <View style={{ marginTop: 8 }} onLayout={onFieldLayout('leaveAt')}>
+                  <TimeField
+                    label="The event lets out at" value={leaveThereAt} onChange={setLeaveThereAt}
+                    invalid={errorField === 'leaveAt'}
+                  />
                 </View>
               )}
               <Text style={[styles.sectionLabel]}>Your own participation</Text>
             </>
           )}
           {mode === 'create' && <Text style={styles.sectionLabel}>Your own participation</Text>}
-          <View style={{ marginTop: 8 }}>
-            <AddressField label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery} picked={home} onPick={setHome} />
-          </View>
-          <View style={{ marginTop: 12 }}>
+          {mode !== 'create' && (
+            <View style={{ marginTop: 8 }} onLayout={onFieldLayout('home')}>
+              <AddressField
+                label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
+                picked={home} onPick={setHome} invalid={errorField === 'home'}
+              />
+            </View>
+          )}
+          <View style={{ marginTop: 12 }} onLayout={onFieldLayout('participation')}>
             <ParticipantFields
               homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
               earliestLeave={earliestLeave} setEarliestLeave={setEarliestLeave}
@@ -616,5 +760,11 @@ const styles = StyleSheet.create({
     backgroundColor: '#f8fafc', borderRadius: 12, padding: 12,
     borderWidth: 1, borderColor: '#e2e8f0',
   },
+  inputInvalid: { borderColor: '#dc2626', borderWidth: 1.5 },
+  errorBanner: {
+    backgroundColor: '#fef2f2', borderColor: '#fecaca', borderWidth: 1,
+    borderRadius: 12, padding: 12, marginBottom: 10,
+  },
+  errorBannerText: { color: '#b91c1c', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   reviewLine: { fontSize: 14, color: '#4338ca', marginTop: 3, lineHeight: 20 },
 });

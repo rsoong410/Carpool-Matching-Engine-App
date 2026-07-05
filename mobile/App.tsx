@@ -59,7 +59,7 @@ import { CalendarTab } from './src/CalendarTab';
 import { CarpoolMap } from './src/CarpoolMap';
 import { EditParticipationModal } from './src/EditParticipationModal';
 import { GroupEventDetail } from './src/GroupEventDetail';
-import { GroupEventForm } from './src/GroupEventForm';
+import { GroupEventDraft, GroupEventForm } from './src/GroupEventForm';
 import { displayCarpool } from './src/ProposedAssignmentView';
 import { ChatListModal } from './src/ChatListModal';
 import { ChatModal } from './src/ChatModal';
@@ -312,6 +312,12 @@ export default function App() {
   // The unified main screen: group events ARE the events now.
   const [eventInvites, setEventInvites] = useState<EventInvite[]>([]);
   const [createOpen, setCreateOpen] = useState(false);      // new-event flow (describe -> share -> review)
+  // Local drafts: half-finished create forms saved on cancel ("finish later").
+  const [drafts, setDrafts] = useState<GroupEventDraft[]>([]);
+  const [draftsOpen, setDraftsOpen] = useState(false);
+  // Which draft the open create form was seeded from — replaced on re-save,
+  // removed on discard or successful create.
+  const [openDraftIndex, setOpenDraftIndex] = useState<number | null>(null);
   const [joinOpen, setJoinOpen] = useState(false);          // join-with-code flow (the header key button)
   const [selectedGeId, setSelectedGeId] = useState<string | null>(null); // which event the map shows
   const [selLegs, setSelLegs] = useState<ProposeResult | null>(null);    // its latest proposed assignment
@@ -504,6 +510,31 @@ export default function App() {
     if (!ownerId) return;
     await leaveGroupEvent(ownerId, groupEventId);
     setGroupEvents((cur) => cur.filter((g) => g.id !== groupEventId));
+  }
+
+  useEffect(() => {
+    if (!ownerId) { setDrafts([]); return; }
+    AsyncStorage.getItem(`drafts:ge:${ownerId}`)
+      .then((raw) => setDrafts(raw ? JSON.parse(raw) : []))
+      .catch(() => setDrafts([]));
+  }, [ownerId]);
+  function persistDrafts(next: GroupEventDraft[]) {
+    setDrafts(next);
+    if (ownerId) AsyncStorage.setItem(`drafts:ge:${ownerId}`, JSON.stringify(next)).catch(() => {});
+  }
+  function closeCreate(draft?: GroupEventDraft | null) {
+    if (draft) {
+      // Save (replacing the one this form was opened from, if any).
+      const next = [...drafts];
+      if (openDraftIndex != null) next[openDraftIndex] = draft;
+      else next.unshift(draft);
+      persistDrafts(next);
+    } else if (openDraftIndex != null) {
+      // Discarded a form that CAME from a draft — the draft goes too.
+      persistDrafts(drafts.filter((_, i) => i !== openDraftIndex));
+    }
+    setCreateOpen(false);
+    setOpenDraftIndex(null);
   }
 
   // The day-before "can you drive tomorrow?" prompt — computed entirely
@@ -732,6 +763,11 @@ export default function App() {
         <Pressable onPress={() => setProfileVisible(true)} style={styles.gearBtn} hitSlop={6}>
           <Text style={styles.gearIcon}>⚙</Text>
         </Pressable>
+        {drafts.length > 0 && (
+          <Pressable onPress={() => setDraftsOpen(true)} style={styles.draftsChip} hitSlop={4}>
+            <Text style={styles.draftsChipText}>Drafts ({drafts.length})</Text>
+          </Pressable>
+        )}
         <Pressable onPress={openCreateEvent} style={styles.addChip}>
           <Text style={styles.addChipText}>+ Add event</Text>
         </Pressable>
@@ -940,9 +976,49 @@ export default function App() {
           mode="create"
           friends={friends}
           groups={groups}
-          onClose={() => setCreateOpen(false)}
-          onDone={(ge) => { upsertGroupEvent(ge); setCreateOpen(false); setSelectedGeId(ge.id); }}
+          prefillHome={home}
+          initialDraft={openDraftIndex != null ? drafts[openDraftIndex] : null}
+          onClose={closeCreate}
+          onDone={(ge) => {
+            upsertGroupEvent(ge);
+            if (openDraftIndex != null) persistDrafts(drafts.filter((_, i) => i !== openDraftIndex));
+            setCreateOpen(false);
+            setOpenDraftIndex(null);
+            setSelectedGeId(ge.id);
+          }}
         />
+      )}
+
+      {draftsOpen && (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setDraftsOpen(false)}>
+          <Pressable style={styles.centerBackdropDrafts} onPress={() => setDraftsOpen(false)}>
+            <Pressable style={styles.draftsCard} onPress={() => {}}>
+              <Text style={styles.draftsTitle}>Drafts</Text>
+              {drafts.length === 0 ? (
+                <Text style={styles.draftsEmpty}>No drafts — cancel out of a new event to save one.</Text>
+              ) : (
+                drafts.map((d, i) => (
+                  <View key={`${d.savedAt}-${i}`} style={styles.draftRow}>
+                    <Pressable
+                      style={{ flex: 1 }}
+                      onPress={() => { setDraftsOpen(false); setOpenDraftIndex(i); setCreateOpen(true); }}
+                    >
+                      <Text style={styles.draftName} numberOfLines={1}>
+                        {d.title || d.dest?.label || 'Untitled event'}
+                      </Text>
+                      <Text style={styles.draftMeta}>
+                        Saved {new Date(d.savedAt).toLocaleDateString()}
+                      </Text>
+                    </Pressable>
+                    <Pressable onPress={() => persistDrafts(drafts.filter((_, j) => j !== i))} hitSlop={8}>
+                      <Text style={styles.draftDelete}>✕</Text>
+                    </Pressable>
+                  </View>
+                ))
+              )}
+            </Pressable>
+          </Pressable>
+        </Modal>
       )}
       {joinOpen && ownerId && (
         <GroupEventForm
@@ -1351,6 +1427,27 @@ const styles = StyleSheet.create({
     borderRadius: 10, paddingVertical: 8, alignItems: 'center',
   },
   drivePromptNoText: { color: '#334155', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+
+  draftsChip: {
+    borderWidth: 1, borderColor: '#c7d2fe', backgroundColor: '#eef2ff',
+    borderRadius: 16, paddingHorizontal: 10, paddingVertical: 6, marginRight: 6,
+  },
+  draftsChipText: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  centerBackdropDrafts: {
+    flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center',
+  },
+  draftsCard: {
+    width: '86%', backgroundColor: '#fff', borderRadius: 16, padding: 18, maxHeight: '70%',
+  },
+  draftsTitle: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 8 },
+  draftsEmpty: { fontSize: 13, color: '#94a3b8', paddingVertical: 8 },
+  draftRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 10,
+    borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
+  },
+  draftName: { fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
+  draftMeta: { fontSize: 12, color: '#94a3b8', marginTop: 1 },
+  draftDelete: { fontSize: 15, color: '#94a3b8', paddingHorizontal: 4 },
 
   // Unified main-screen event rows (group events) + friend-invite cards.
   geRow: {
