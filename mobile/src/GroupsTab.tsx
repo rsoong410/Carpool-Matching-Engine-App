@@ -11,8 +11,10 @@ import { useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { EditParticipationModal } from './EditParticipationModal';
+import { Fab } from './Fab';
 import { GroupEventDetail } from './GroupEventDetail';
 import { GroupEventForm } from './GroupEventForm';
+import { avatarColor } from './theme';
 import { ChatThread, Friend, Group, GroupEvent } from './types';
 
 function GroupDetail({
@@ -139,6 +141,9 @@ export function GroupsTab({
   const liveViewing = viewing ? groups.find((g) => g.id === viewing.id) ?? null : null;
 
   const [geForm, setGeForm] = useState<'create' | 'join' | null>(null);
+  // The FAB's two flows — small centered modals instead of inline inputs.
+  const [createGroupOpen, setCreateGroupOpen] = useState(false);
+  const [joinGroupOpen, setJoinGroupOpen] = useState(false);
   const [viewingGe, setViewingGe] = useState<GroupEvent | null>(null);
   const [editingGe, setEditingGe] = useState<GroupEvent | null>(null);
   const liveViewingGe = viewingGe ? groupEvents.find((g) => g.id === viewingGe.id) ?? null : null;
@@ -151,6 +156,7 @@ export function GroupsTab({
     try {
       await onCreate(trimmed);
       setName('');
+      setCreateGroupOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -166,6 +172,7 @@ export function GroupsTab({
     try {
       await onRedeem(code);
       setAddCode('');
+      setJoinGroupOpen(false);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -207,45 +214,81 @@ export function GroupsTab({
         {loading ? (
           <ActivityIndicator style={{ marginTop: 12 }} />
         ) : groups.length === 0 ? (
-          <Text style={styles.empty}>No groups yet — create one or join with a code below.</Text>
+          <Text style={styles.empty}>No groups yet — tap ＋ to create one or join with a code.</Text>
         ) : (
           groups.map((g) => (
-            <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.row}>
-              <Text style={styles.name} numberOfLines={1}>{g.name}</Text>
-              <Text style={styles.memberCount}>{g.members.length} member{g.members.length === 1 ? '' : 's'} ›</Text>
+            <Pressable key={g.id} onPress={() => setViewing(g)} style={styles.groupCard}>
+              <View style={[styles.avatarCircle, { backgroundColor: avatarColor(g.name) }]}>
+                <Text style={styles.avatarInitial}>{(g.name[0] ?? '?').toUpperCase()}</Text>
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.groupCardName} numberOfLines={1}>{g.name}</Text>
+                <Text style={styles.groupCardMeta}>
+                  {g.members.length} member{g.members.length === 1 ? '' : 's'}
+                </Text>
+              </View>
+              <Text style={styles.chev}>›</Text>
             </Pressable>
           ))
         )}
-
-        <View style={styles.addRow}>
-          <TextInput
-            style={styles.addInput}
-            placeholder="New group name"
-            value={name}
-            onChangeText={setName}
-          />
-          <Pressable onPress={create} disabled={creating || name.trim().length < 2} style={[styles.addBtn, (creating || name.trim().length < 2) && { opacity: 0.5 }]}>
-            <Text style={styles.addBtnText}>{creating ? '…' : 'Create'}</Text>
-          </Pressable>
-        </View>
-
-        <Text style={styles.sectionLabel}>Have a group code?</Text>
-        <View style={styles.addRow}>
-          <TextInput
-            style={[styles.addInput, { textTransform: 'uppercase' }]}
-            placeholder="e.g. AB23CD"
-            value={addCode}
-            onChangeText={setAddCode}
-            autoCapitalize="characters"
-            autoCorrect={false}
-            maxLength={6}
-          />
-          <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
-            <Text style={styles.addBtnText}>{redeeming ? '…' : 'Join'}</Text>
-          </Pressable>
-        </View>
-        {error && <Text style={styles.error}>{error}</Text>}
       </ScrollView>
+
+      <Fab actions={[
+        { icon: '👪', label: 'Create a group', onPress: () => { setError(null); setCreateGroupOpen(true); } },
+        { icon: '🔑', label: 'Join with a code', onPress: () => { setError(null); setJoinGroupOpen(true); } },
+      ]} />
+
+      {createGroupOpen && (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setCreateGroupOpen(false)}>
+          <Pressable style={styles.miniBackdrop} onPress={() => setCreateGroupOpen(false)}>
+            <Pressable style={styles.miniCard} onPress={() => {}}>
+              <Text style={styles.miniTitle}>Create a group</Text>
+              <TextInput
+                style={styles.miniInput}
+                placeholder="Group name"
+                value={name}
+                onChangeText={setName}
+                autoFocus
+              />
+              {error && <Text style={styles.error}>{error}</Text>}
+              <Pressable
+                onPress={create}
+                disabled={creating || name.trim().length < 2}
+                style={[styles.miniBtn, (creating || name.trim().length < 2) && { opacity: 0.5 }]}
+              >
+                <Text style={styles.miniBtnText}>{creating ? '…' : 'Create'}</Text>
+              </Pressable>
+            </Pressable>
+          </Pressable>
+        </Modal>
+      )}
+      {joinGroupOpen && (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setJoinGroupOpen(false)}>
+          <Pressable style={styles.miniBackdrop} onPress={() => setJoinGroupOpen(false)}>
+            <Pressable style={styles.miniCard} onPress={() => {}}>
+              <Text style={styles.miniTitle}>Join with a code</Text>
+              <TextInput
+                style={[styles.miniInput, { textTransform: 'uppercase' }]}
+                placeholder="e.g. AB23CD"
+                value={addCode}
+                onChangeText={setAddCode}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                maxLength={6}
+                autoFocus
+              />
+              {error && <Text style={styles.error}>{error}</Text>}
+              <Pressable
+                onPress={redeem}
+                disabled={redeeming || !addCode.trim()}
+                style={[styles.miniBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}
+              >
+                <Text style={styles.miniBtnText}>{redeeming ? '…' : 'Join'}</Text>
+              </Pressable>
+            </Pressable>
+          </Pressable>
+        </Modal>
+      )}
 
       {geForm && (
         <GroupEventForm
@@ -303,6 +346,32 @@ const styles = StyleSheet.create({
   mintedBox: { marginHorizontal: 16, backgroundColor: '#eef2ff', borderRadius: 10, padding: 12 },
   mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  groupCard: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: '#fff', borderRadius: 16, padding: 14, marginBottom: 10,
+    borderWidth: 1, borderColor: '#e2e8f0',
+  },
+  groupCardName: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  groupCardMeta: { fontSize: 13, color: '#64748b', marginTop: 2 },
+  avatarCircle: {
+    width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center',
+  },
+  avatarInitial: { color: '#fff', fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  chev: { fontSize: 22, color: '#cbd5e1', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  miniBackdrop: {
+    flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center',
+  },
+  miniCard: { width: '84%', backgroundColor: '#fff', borderRadius: 18, padding: 18 },
+  miniTitle: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 10 },
+  miniInput: {
+    borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
+    paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
+  },
+  miniBtn: {
+    backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12,
+    alignItems: 'center', marginTop: 12,
+  },
+  miniBtnText: { color: '#fff', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   groupChatBtn: {
     marginTop: 12, backgroundColor: '#3B6FF0', borderRadius: 12,
     paddingVertical: 11, alignItems: 'center',

@@ -19,7 +19,7 @@ import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
 import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, redeemGroupEvent, respondEventInvite } from './api';
-import { DAY_NAMES } from './theme';
+import { avatarColor, DAY_NAMES } from './theme';
 import { EMPTY_TIME, TimeField, TimeInput, timeInputToIso } from './TimeField';
 import { Friend, Group, GroupEvent, Location, ParticipantIn } from './types';
 
@@ -353,6 +353,8 @@ export function GroupEventForm({
   const [page, setPage] = useState<'form' | 'share' | 'review'>('form');
   const [inviteeOwners, setInviteeOwners] = useState<string[]>([]);
   const [shareGroupId, setShareGroupId] = useState<string | null>(groupId);
+  // Which group card is expanded to show its members (peek before posting).
+  const [expandedGroupId, setExpandedGroupId] = useState<string | null>(null);
 
   function toggleInvitee(owner_: string) {
     setInviteeOwners((cur) => (cur.includes(owner_) ? cur.filter((o) => o !== owner_) : [...cur, owner_]));
@@ -502,30 +504,66 @@ export function GroupEventForm({
                 Who should see this event? Pick friends to invite directly, post it to one
                 of your groups, or just share the invite code afterward.
               </Text>
-              {friends.length > 0 && (
-                <>
-                  <Text style={styles.sectionLabel}>Invite friends directly</Text>
-                  {friends.map((f) => (
-                    <Pressable key={f.owner} style={[styles.checkRow, { marginTop: 8 }]} onPress={() => toggleInvitee(f.owner)}>
-                      <Text style={styles.checkbox}>{inviteeOwners.includes(f.owner) ? '☑' : '☐'}</Text>
-                      <Text style={styles.checkLabel}>{f.username ?? 'Someone'}</Text>
-                    </Pressable>
-                  ))}
-                </>
-              )}
               {groups.length > 0 && (
                 <>
                   <Text style={styles.sectionLabel}>Post to a group</Text>
-                  <Pressable style={[styles.checkRow, { marginTop: 8 }]} onPress={() => setShareGroupId(null)}>
-                    <Text style={styles.checkbox}>{shareGroupId === null ? '◉' : '○'}</Text>
-                    <Text style={styles.checkLabel}>No group — invite code / friends only</Text>
-                  </Pressable>
-                  {groups.map((g) => (
-                    <Pressable key={g.id} style={[styles.checkRow, { marginTop: 8 }]} onPress={() => setShareGroupId(g.id)}>
-                      <Text style={styles.checkbox}>{shareGroupId === g.id ? '◉' : '○'}</Text>
-                      <Text style={styles.checkLabel}>{g.name}</Text>
-                    </Pressable>
-                  ))}
+                  <Text style={styles.shareHint}>
+                    Everyone in the group sees the event and can join. Tap a card to select
+                    it; tap "members" to peek at who's inside.
+                  </Text>
+                  {groups.map((g) => {
+                    const selected = shareGroupId === g.id;
+                    const expanded = expandedGroupId === g.id;
+                    return (
+                      <Pressable
+                        key={g.id}
+                        style={[styles.groupPickCard, selected && styles.groupPickCardOn]}
+                        onPress={() => setShareGroupId(selected ? null : g.id)}
+                      >
+                        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+                          <View style={[styles.pickAvatar, { backgroundColor: avatarColor(g.name) }]}>
+                            <Text style={styles.pickAvatarText}>{(g.name[0] ?? '?').toUpperCase()}</Text>
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.groupPickName} numberOfLines={1}>{g.name}</Text>
+                            <Pressable onPress={() => setExpandedGroupId(expanded ? null : g.id)} hitSlop={6}>
+                              <Text style={styles.groupPickMembersLink}>
+                                {g.members.length} member{g.members.length === 1 ? '' : 's'} {expanded ? '▴' : '▾'}
+                              </Text>
+                            </Pressable>
+                          </View>
+                          {selected && <Text style={styles.groupPickCheck}>✓</Text>}
+                        </View>
+                        {expanded && (
+                          <Text style={styles.groupPickMemberList}>
+                            {g.members.map((m) => m.username ?? 'Someone').join(', ')}
+                          </Text>
+                        )}
+                      </Pressable>
+                    );
+                  })}
+                </>
+              )}
+              {friends.length > 0 && (
+                <>
+                  <Text style={styles.sectionLabel}>Invite friends directly</Text>
+                  <View style={styles.chipWrap}>
+                    {friends.map((f) => {
+                      const on = inviteeOwners.includes(f.owner);
+                      const name = f.username ?? 'Someone';
+                      return (
+                        <Pressable
+                          key={f.owner}
+                          style={[styles.friendChip, on && styles.friendChipOn]}
+                          onPress={() => toggleInvitee(f.owner)}
+                        >
+                          <Text style={[styles.friendChipText, on && styles.friendChipTextOn]}>
+                            {on ? '✓ ' : ''}{name}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 </>
               )}
               {friends.length === 0 && groups.length === 0 && (
@@ -766,5 +804,25 @@ const styles = StyleSheet.create({
     borderRadius: 12, padding: 12, marginBottom: 10,
   },
   errorBannerText: { color: '#b91c1c', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  shareHint: { fontSize: 13, color: '#64748b', marginTop: 4, lineHeight: 19 },
+  groupPickCard: {
+    backgroundColor: '#fff', borderRadius: 16, padding: 14, marginTop: 10,
+    borderWidth: 1.5, borderColor: '#e2e8f0',
+  },
+  groupPickCardOn: { borderColor: '#3B6FF0', backgroundColor: '#eff6ff' },
+  groupPickName: { fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  groupPickMembersLink: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_600SemiBold', fontWeight: '600', marginTop: 2 },
+  groupPickMemberList: { fontSize: 13, color: '#475569', marginTop: 8, lineHeight: 19 },
+  groupPickCheck: { fontSize: 18, color: '#3B6FF0', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  pickAvatar: { width: 40, height: 40, borderRadius: 20, alignItems: 'center', justifyContent: 'center' },
+  pickAvatarText: { color: '#fff', fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  chipWrap: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginTop: 8 },
+  friendChip: {
+    borderWidth: 1.5, borderColor: '#e2e8f0', borderRadius: 18,
+    paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#fff',
+  },
+  friendChipOn: { borderColor: '#3B6FF0', backgroundColor: '#eff6ff' },
+  friendChipText: { fontSize: 14, color: '#334155', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  friendChipTextOn: { color: '#1d4ed8', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   reviewLine: { fontSize: 14, color: '#4338ca', marginTop: 3, lineHeight: 20 },
 });

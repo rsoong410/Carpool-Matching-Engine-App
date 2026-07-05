@@ -132,3 +132,12 @@ export function nextOccurrenceLabel(days: number[]): string {
   const d = nextOccurrence(days);
   return `${DAY_NAMES[d.getDay()]}, ${MONTH_NAMES[d.getMonth()]} ${d.getDate()}`;
 }
+
+/** A stable, friendly color for a name's avatar circle — same name, same
+ * color, everywhere (groups, friends, member lists). */
+const AVATAR_PALETTE = ['#3B6FF0', '#7C3AED', '#16A34A', '#EA580C', '#0D9488', '#DB2777', '#CA8A04', '#DC2626'];
+export function avatarColor(name: string): string {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;
+  return AVATAR_PALETTE[Math.abs(h) % AVATAR_PALETTE.length];
+}

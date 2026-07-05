@@ -6,8 +6,10 @@
  */
 
 import { useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
+import { Fab } from './Fab';
+import { avatarColor } from './theme';
 import { Friend } from './types';
 
 export function FriendsTab({
@@ -25,6 +27,9 @@ export function FriendsTab({
 }) {
   const [inviting, setInviting] = useState(false);
   const [mintedCode, setMintedCode] = useState<string | null>(null);
+  // The FAB's two flows — small centered modals instead of inline inputs.
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [enterCodeOpen, setEnterCodeOpen] = useState(false);
   const [addCode, setAddCode] = useState('');
   const [redeeming, setRedeeming] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -47,16 +52,18 @@ export function FriendsTab({
     }
   }
 
-  async function redeem() {
+  async function redeem(): Promise<boolean> {
     const code = addCode.trim();
-    if (!code) return;
+    if (!code) return false;
     setRedeeming(true);
     setError(null);
     try {
       await onRedeem(code);
       setAddCode('');
+      return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      return false;
     } finally {
       setRedeeming(false);
     }
@@ -77,50 +84,87 @@ export function FriendsTab({
     <View style={styles.screen}>
       <Text style={styles.title}>Friends</Text>
 
-      <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+      <ScrollView contentContainerStyle={{ paddingBottom: 90 }}>
         <Text style={styles.sectionLabel}>{friends.length > 0 ? `${friends.length} friend${friends.length === 1 ? '' : 's'}` : 'Your friends'}</Text>
         {loading ? (
           <ActivityIndicator style={{ marginTop: 20 }} />
         ) : friends.length === 0 ? (
-          <Text style={styles.empty}>No friends yet — invite someone below.</Text>
+          <Text style={styles.empty}>No friends yet — tap ＋ to invite someone or enter their code.</Text>
         ) : (
-          friends.map((f) => (
-            <View key={f.owner} style={styles.row}>
-              <Text style={styles.name} numberOfLines={1}>{f.username ?? 'Someone'}</Text>
-              <Pressable onPress={() => confirmRemove(f)} hitSlop={8}>
-                <Text style={styles.remove}>Remove</Text>
-              </Pressable>
-            </View>
-          ))
+          friends.map((f) => {
+            const name = f.username ?? 'Someone';
+            return (
+              <View key={f.owner} style={styles.friendCard}>
+                <View style={[styles.avatarCircle, { backgroundColor: avatarColor(name) }]}>
+                  <Text style={styles.avatarInitial}>{name[0].toUpperCase()}</Text>
+                </View>
+                <Text style={styles.friendName} numberOfLines={1}>{name}</Text>
+                <Pressable onPress={() => confirmRemove(f)} hitSlop={8}>
+                  <Text style={styles.remove}>Remove</Text>
+                </Pressable>
+              </View>
+            );
+          })
         )}
-
-        <Pressable onPress={invite} disabled={inviting} style={[styles.inviteBtn, { marginTop: 14 }, inviting && { opacity: 0.6 }]}>
-          <Text style={styles.inviteBtnText}>{inviting ? 'Creating…' : '+ Invite a friend'}</Text>
-        </Pressable>
-        {mintedCode && (
-          <View style={styles.mintedBox}>
-            <Text style={styles.mintedLabel}>Your invite code</Text>
-            <Text style={styles.mintedCode}>{mintedCode}</Text>
-          </View>
-        )}
-
-        <Text style={styles.sectionLabel}>Have a code?</Text>
-        <View style={styles.addRow}>
-          <TextInput
-            style={styles.addInput}
-            placeholder="e.g. AB23CD"
-            value={addCode}
-            onChangeText={setAddCode}
-            autoCapitalize="characters"
-            autoCorrect={false}
-            maxLength={6}
-          />
-          <Pressable onPress={redeem} disabled={redeeming || !addCode.trim()} style={[styles.addBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}>
-            <Text style={styles.addBtnText}>{redeeming ? '…' : 'Add'}</Text>
-          </Pressable>
-        </View>
-        {error && <Text style={styles.error}>{error}</Text>}
       </ScrollView>
+
+      <Fab actions={[
+        { icon: '✉️', label: 'Invite a friend', onPress: () => { setError(null); setInviteOpen(true); } },
+        { icon: '🔑', label: 'Enter a code', onPress: () => { setError(null); setEnterCodeOpen(true); } },
+      ]} />
+
+      {inviteOpen && (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setInviteOpen(false)}>
+          <Pressable style={styles.miniBackdrop} onPress={() => setInviteOpen(false)}>
+            <Pressable style={styles.miniCard} onPress={() => {}}>
+              <Text style={styles.miniTitle}>Invite a friend</Text>
+              {mintedCode ? (
+                <View style={styles.mintedBox}>
+                  <Text style={styles.mintedLabel}>Share this code — one use</Text>
+                  <Text style={styles.mintedCode}>{mintedCode}</Text>
+                </View>
+              ) : (
+                <Text style={styles.miniBody}>
+                  Mint a one-time code your friend enters on their own Friends tab.
+                </Text>
+              )}
+              {error && <Text style={styles.error}>{error}</Text>}
+              <Pressable onPress={invite} disabled={inviting} style={[styles.miniBtn, inviting && { opacity: 0.6 }]}>
+                <Text style={styles.miniBtnText}>
+                  {inviting ? 'Creating…' : mintedCode ? 'Mint another code' : 'Create invite code'}
+                </Text>
+              </Pressable>
+            </Pressable>
+          </Pressable>
+        </Modal>
+      )}
+      {enterCodeOpen && (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setEnterCodeOpen(false)}>
+          <Pressable style={styles.miniBackdrop} onPress={() => setEnterCodeOpen(false)}>
+            <Pressable style={styles.miniCard} onPress={() => {}}>
+              <Text style={styles.miniTitle}>Enter a friend's code</Text>
+              <TextInput
+                style={[styles.miniInput, { textTransform: 'uppercase' }]}
+                placeholder="e.g. AB23CD"
+                value={addCode}
+                onChangeText={setAddCode}
+                autoCapitalize="characters"
+                autoCorrect={false}
+                maxLength={6}
+                autoFocus
+              />
+              {error && <Text style={styles.error}>{error}</Text>}
+              <Pressable
+                onPress={async () => { if (await redeem()) setEnterCodeOpen(false); }}
+                disabled={redeeming || !addCode.trim()}
+                style={[styles.miniBtn, (redeeming || !addCode.trim()) && { opacity: 0.5 }]}
+              >
+                <Text style={styles.miniBtnText}>{redeeming ? '…' : 'Add friend'}</Text>
+              </Pressable>
+            </Pressable>
+          </Pressable>
+        </Modal>
+      )}
     </View>
   );
 }
@@ -152,4 +196,27 @@ const styles = StyleSheet.create({
   },
   name: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a', flex: 1 },
   remove: { fontSize: 13, color: '#dc2626', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  friendCard: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: '#fff', borderRadius: 16, padding: 14, marginBottom: 10,
+    borderWidth: 1, borderColor: '#e2e8f0',
+  },
+  friendName: { flex: 1, fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  avatarCircle: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
+  avatarInitial: { color: '#fff', fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  miniBackdrop: {
+    flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center',
+  },
+  miniCard: { width: '84%', backgroundColor: '#fff', borderRadius: 18, padding: 18 },
+  miniTitle: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 10 },
+  miniBody: { fontSize: 14, color: '#475569', lineHeight: 20 },
+  miniInput: {
+    borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
+    paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
+  },
+  miniBtn: {
+    backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12,
+    alignItems: 'center', marginTop: 12,
+  },
+  miniBtnText: { color: '#fff', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
 });
