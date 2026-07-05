@@ -199,10 +199,8 @@ export interface CreateGroupEventInput {
   destination: Location;
   days: number[];
   two_way: boolean;
-  out_arrival_earliest: string;
-  out_arrival_latest: string;
-  ret_pickup_earliest?: string | null;
-  ret_pickup_latest?: string | null;
+  out_arrive_by: string;          // the single shared "be there by" time (ISO)
+  ret_leave_at?: string | null;   // when the event lets out (two_way only)
   participant: ParticipantIn;
 }
 
@@ -221,6 +219,27 @@ async function postJson<T>(path: string, body: unknown): Promise<T> {
 
 export const createGroupEvent = (body: CreateGroupEventInput) =>
   postJson<GroupEvent>('/group-events', body);
+
+/** Remove an event entirely — creator only; everything hanging off it goes. */
+export async function deleteGroupEvent(owner: string, groupEventId: string): Promise<void> {
+  const res = await fetch(
+    `${BASE_URL}/group-events/${encodeURIComponent(groupEventId)}?owner=${encodeURIComponent(owner)}`,
+    { method: 'DELETE' },
+  );
+  if (!res.ok) {
+    const detail = await res.text();
+    throw new Error(`Deleting the event failed (${res.status}): ${detail}`);
+  }
+}
+
+/** Raise (or lower) your hand to drive one leg — the assignment re-runs
+ * immediately and honors the volunteer outright when their schedule works. */
+export const volunteerToDrive = (
+  owner: string, groupEventId: string, leg: 'outbound' | 'return', volunteering: boolean,
+) =>
+  postJson<GroupEvent>(`/group-events/${encodeURIComponent(groupEventId)}/volunteer`, {
+    owner, leg, volunteering,
+  });
 
 export async function listGroupEvents(owner: string): Promise<GroupEvent[]> {
   const res = await fetch(`${BASE_URL}/group-events?owner=${encodeURIComponent(owner)}`);

@@ -15,9 +15,15 @@ import { hhmm } from './theme';
 import { AvailabilityEntry, GroupEvent, Participant, ProposedLeg } from './types';
 
 function participantLine(p: Participant): string {
-  const legs = [p.join_outbound ? 'there' : null, p.join_return ? 'back' : null].filter(Boolean).join(' + ');
-  const drive = p.can_drive ? ` · could drive (${p.seats} seat${p.seats === 1 ? '' : 's'})` : '';
-  return `${legs || 'no legs joined'}${drive}`;
+  const legs = p.join_outbound && p.join_return ? 'Riding both ways'
+    : p.join_outbound ? 'Riding there only'
+    : p.join_return ? 'Riding back only'
+    : 'Not riding';
+  const drives = [p.can_drive_out ? 'there' : null, p.can_drive_ret ? 'back' : null].filter(Boolean);
+  const drive = drives.length > 0
+    ? ` · can drive ${drives.length === 2 ? 'both ways' : drives[0]} (${p.seats} seat${p.seats === 1 ? '' : 's'})`
+    : '';
+  return `${legs}${drive}`;
 }
 
 export function GroupEventDetail({
@@ -198,12 +204,12 @@ export function GroupEventDetail({
           <View style={styles.summaryCard}>
             <Text style={styles.summaryLine}>🏁 {event.destination.label || 'Destination'}</Text>
             <Text style={styles.summaryLine}>
-              Arrive by {hhmm(event.out_arrival_earliest)}–{hhmm(event.out_arrival_latest)}
+              Arrive by {hhmm(event.out_arrive_by)}
               {event.days.length > 0 ? ' · repeats' : ' · one-time'}
             </Text>
-            {event.two_way && event.ret_pickup_earliest && event.ret_pickup_latest && (
+            {event.two_way && event.ret_leave_at && (
               <Text style={styles.summaryLine}>
-                Return leave {hhmm(event.ret_pickup_earliest)}–{hhmm(event.ret_pickup_latest)}
+                Heads home at {hhmm(event.ret_leave_at)}
               </Text>
             )}
           </View>

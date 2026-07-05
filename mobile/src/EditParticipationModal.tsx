@@ -8,19 +8,15 @@ import { useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { updateParticipation } from './api';
-import { ParticipantFields, toIso } from './GroupEventForm';
-import { GroupEvent, Location, Participant } from './types';
+import { ParticipantFields } from './GroupEventForm';
+import { EMPTY_TIME, isoToTimeInput, timeInputToIso, TimeInput } from './TimeField';
+import { GroupEvent, Location, Participant, ParticipantIn } from './types';
 
-/** Split an ISO datetime back into ("M/D/YYYY", "h:mm AM/PM") for prefilling
- * the same free-text fields ParticipantFields/toIso already work with. */
-function fromIso(iso: string): { date: string; time: string } {
-  const d = new Date(iso);
-  const date = `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`;
-  let h = d.getHours();
-  const ap = h < 12 ? 'AM' : 'PM';
-  h = ((h + 11) % 12) + 1;
-  const time = `${h}:${String(d.getMinutes()).padStart(2, '0')} ${ap}`;
-  return { date, time };
+/** The event's own date as "M/D/YYYY" — the single times the user edits
+ * must land on that calendar date when rebuilt into ISO datetimes. */
+function eventDateStr(event: GroupEvent): string {
+  const iso = event.out_arrive_by;
+  return `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}/${iso.slice(0, 4)}`;
 }
 
 export function EditParticipationModal({
@@ -36,44 +32,51 @@ export function EditParticipationModal({
   onSaved: (ge: GroupEvent) => void;
   onClose: () => void;
 }) {
-  const seed = mine.out_pickup_earliest ? fromIso(mine.out_pickup_earliest)
-    : mine.ret_arrival_earliest ? fromIso(mine.ret_arrival_earliest)
-    : { date: '', time: '' };
-
   const [homeQuery, setHomeQuery] = useState('');
   const [home, setHome] = useState<Location | null>(mine.origin);
-  const [outEarliest, setOutEarliest] = useState(mine.out_pickup_earliest ? fromIso(mine.out_pickup_earliest).time : '');
-  const [outLatest, setOutLatest] = useState(mine.out_pickup_latest ? fromIso(mine.out_pickup_latest).time : '');
-  const [retEarliest, setRetEarliest] = useState(mine.ret_arrival_earliest ? fromIso(mine.ret_arrival_earliest).time : '');
-  const [retLatest, setRetLatest] = useState(mine.ret_arrival_latest ? fromIso(mine.ret_arrival_latest).time : '');
-  const [canDrive, setCanDrive] = useState(mine.can_drive);
+  const [earliestLeave, setEarliestLeave] = useState<TimeInput>(
+    mine.out_earliest_leave ? isoToTimeInput(mine.out_earliest_leave) : EMPTY_TIME,
+  );
+  const [homeBy, setHomeBy] = useState<TimeInput>(
+    mine.ret_home_by ? isoToTimeInput(mine.ret_home_by) : { ...EMPTY_TIME, ap: 'PM' },
+  );
+  const [canDriveOut, setCanDriveOut] = useState(mine.can_drive_out);
+  const [canDriveRet, setCanDriveRet] = useState(mine.can_drive_ret);
   const [seats, setSeats] = useState(String(mine.seats));
   const [joinOutbound, setJoinOutbound] = useState(mine.join_outbound);
   const [joinReturn, setJoinReturn] = useState(mine.join_return);
+  const [retSame, setRetSame] = useState(mine.ret_destination == null);
+  const [retDestQuery, setRetDestQuery] = useState('');
+  const [retDest, setRetDest] = useState<Location | null>(mine.ret_destination);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   async function save() {
     setError(null);
     if (!home) { setError('Set your home address'); return; }
-    const dateStr = seed.date || (new Date(Date.now() + 86400000)).toLocaleDateString();
-    const body = {
-      origin: home, can_drive: canDrive, seats: canDrive ? Math.max(1, parseInt(seats, 10) || 1) : 1,
-      join_outbound: joinOutbound, join_return: joinReturn,
-    } as Parameters<typeof updateParticipation>[2];
+    const dateStr = eventDateStr(event);
+    const anyDriving = (joinOutbound && canDriveOut) || (joinReturn && canDriveRet);
+    const body: ParticipantIn = {
+      origin: home,
+      can_drive_out: joinOutbound && canDriveOut,
+      can_drive_ret: joinReturn && canDriveRet,
+      seats: anyDriving ? Math.max(1, parseInt(seats, 10) || 1) : 1,
+      join_outbound: joinOutbound,
+      join_return: joinReturn,
+    };
     if (joinOutbound) {
-      const oe = toIso(dateStr, outEarliest);
-      const ol = toIso(dateStr, outLatest);
-      if (!oe || !ol) { setError('Enter a valid "leave home" time range'); return; }
-      body.out_pickup_earliest = oe;
-      body.out_pickup_latest = ol;
+      const leave = timeInputToIso(dateStr, earliestLeave);
+      if (!leave) { setError('Enter the earliest time you can leave'); return; }
+      body.out_earliest_leave = leave;
     }
     if (joinReturn) {
-      const re = toIso(dateStr, retEarliest);
-      const rl = toIso(dateStr, retLatest);
-      if (!re || !rl) { setError('Enter a valid "be home by" time range'); return; }
-      body.ret_arrival_earliest = re;
-      body.ret_arrival_latest = rl;
+      const by = timeInputToIso(dateStr, homeBy);
+      if (!by) { setError('Enter the time you need to be home by'); return; }
+      body.ret_home_by = by;
+      if (!retSame) {
+        if (!retDest) { setError('Pick your drop-off address for the way back'); return; }
+        body.ret_destination = retDest;
+      }
     }
     setSubmitting(true);
     try {
@@ -95,11 +98,16 @@ export function EditParticipationModal({
         <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
           <ParticipantFields
             homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
-            outEarliest={outEarliest} setOutEarliest={setOutEarliest} outLatest={outLatest} setOutLatest={setOutLatest}
-            retEarliest={retEarliest} setRetEarliest={setRetEarliest} retLatest={retLatest} setRetLatest={setRetLatest}
-            canDrive={canDrive} setCanDrive={setCanDrive} seats={seats} setSeats={setSeats}
+            earliestLeave={earliestLeave} setEarliestLeave={setEarliestLeave}
+            homeBy={homeBy} setHomeBy={setHomeBy}
+            canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
+            canDriveRet={canDriveRet} setCanDriveRet={setCanDriveRet}
+            seats={seats} setSeats={setSeats}
             joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
             joinReturn={joinReturn} setJoinReturn={setJoinReturn}
+            retSame={retSame} setRetSame={setRetSame}
+            retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
+            retDest={retDest} onRetDest={setRetDest}
             showReturn={event.two_way}
           />
           {error && <Text style={styles.error}>{error}</Text>}

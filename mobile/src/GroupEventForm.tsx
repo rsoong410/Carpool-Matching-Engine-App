@@ -19,6 +19,7 @@ import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, Text
 
 import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, redeemGroupEvent, respondEventInvite } from './api';
 import { DAY_NAMES } from './theme';
+import { EMPTY_TIME, TimeField, TimeInput, timeInputToIso } from './TimeField';
 import { Friend, Group, GroupEvent, Location, ParticipantIn } from './types';
 
 /** Debounced address suggestions — re-query ~400ms after typing stops. Same
@@ -73,92 +74,104 @@ function AddressField({
   );
 }
 
-function TimeField({ label, value, onChange }: { label: string; value: string; onChange: (s: string) => void }) {
-  return (
-    <View style={{ flex: 1 }}>
-      <Text style={styles.label}>{label}</Text>
-      <TextInput style={styles.input} placeholder="e.g. 7:30 AM" value={value} onChangeText={onChange} />
-    </View>
-  );
-}
-
-/** Parse "7:30 AM" / "07:30" style text + a date string into an ISO datetime,
- * or null if unparseable — lenient, since this is a v1 text field, not a
- * picker that can only ever produce valid values. */
-export function toIso(dateStr: string, timeStr: string): string | null {
-  const d = dateStr.trim();
-  const t = timeStr.trim();
-  const dm = d.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-  const tm = t.match(/^(\d{1,2}):(\d{2})\s*([AaPp][Mm])?$/);
-  if (!dm || !tm) return null;
-  const [, mo, day, yr] = dm;
-  let [, h, min, ap] = tm;
-  let hour = parseInt(h, 10);
-  if (ap) {
-    const isPm = ap.toLowerCase() === 'pm';
-    hour = (hour % 12) + (isPm ? 12 : 0);
-  }
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${yr}-${pad(parseInt(mo, 10))}-${pad(parseInt(day, 10))}T${pad(hour)}:${min}:00`;
-}
-
 export function todayPlus1(): string {
   const d = new Date();
   d.setDate(d.getDate() + 1);
   return `${d.getMonth() + 1}/${d.getDate()}/${d.getFullYear()}`;
 }
 
-/** Shared "what I bring to this event" section — used both when creating a
- * new group event (the creator is just another participant) and when
- * joining an existing one by code. */
+/** Shared "what I bring to this event" section — used when creating a new
+ * event (the creator is just another participant), joining by code, or
+ * accepting a friend's invite. Single times only; per-leg driving toggles
+ * (one family may take everyone THERE but not back); an optional different
+ * return drop-off ("same as departure" by default). */
 export function ParticipantFields({
   homeQuery, onHomeQuery, home, onHome,
-  outEarliest, setOutEarliest, outLatest, setOutLatest,
-  retEarliest, setRetEarliest, retLatest, setRetLatest,
-  canDrive, setCanDrive, seats, setSeats,
+  earliestLeave, setEarliestLeave,
+  homeBy, setHomeBy,
+  canDriveOut, setCanDriveOut, canDriveRet, setCanDriveRet,
+  seats, setSeats,
   joinOutbound, setJoinOutbound, joinReturn, setJoinReturn,
+  retSame, setRetSame, retDestQuery, onRetDestQuery, retDest, onRetDest,
   showReturn,
+  invalidField = null,
 }: {
   homeQuery: string; onHomeQuery: (s: string) => void; home: Location | null; onHome: (l: Location | null) => void;
-  outEarliest: string; setOutEarliest: (s: string) => void; outLatest: string; setOutLatest: (s: string) => void;
-  retEarliest: string; setRetEarliest: (s: string) => void; retLatest: string; setRetLatest: (s: string) => void;
-  canDrive: boolean; setCanDrive: (b: boolean) => void; seats: string; setSeats: (s: string) => void;
+  earliestLeave: TimeInput; setEarliestLeave: (t: TimeInput) => void;
+  homeBy: TimeInput; setHomeBy: (t: TimeInput) => void;
+  canDriveOut: boolean; setCanDriveOut: (b: boolean) => void;
+  canDriveRet: boolean; setCanDriveRet: (b: boolean) => void;
+  seats: string; setSeats: (s: string) => void;
   joinOutbound: boolean; setJoinOutbound: (b: boolean) => void; joinReturn: boolean; setJoinReturn: (b: boolean) => void;
+  retSame: boolean; setRetSame: (b: boolean) => void;
+  retDestQuery: string; onRetDestQuery: (s: string) => void;
+  retDest: Location | null; onRetDest: (l: Location | null) => void;
   showReturn: boolean;
+  invalidField?: string | null;  // 'home' | 'earliestLeave' | 'homeBy' | 'retDest'
 }) {
   return (
     <>
-      <AddressField label="🏠 Your home" query={homeQuery} onQuery={onHomeQuery} picked={home} onPick={onHome} />
-      <View style={{ flexDirection: 'row', gap: 16, marginTop: 12 }}>
+      <View style={[{ marginTop: 4 }, joinOutbound ? styles.legCard : null]}>
         <Pressable style={styles.checkRow} onPress={() => setJoinOutbound(!joinOutbound)}>
           <Text style={styles.checkbox}>{joinOutbound ? '☑' : '☐'}</Text>
-          <Text style={styles.checkLabel}>Ride there</Text>
+          <Text style={styles.checkLabel}>Riding there</Text>
         </Pressable>
-        {showReturn && (
-          <Pressable style={styles.checkRow} onPress={() => setJoinReturn(!joinReturn)}>
-            <Text style={styles.checkbox}>{joinReturn ? '☑' : '☐'}</Text>
-            <Text style={styles.checkLabel}>Ride back</Text>
-          </Pressable>
+        {joinOutbound && (
+          <>
+            <View style={{ marginTop: 10 }}>
+              <TimeField
+                label="Earliest I can leave"
+                value={earliestLeave}
+                onChange={setEarliestLeave}
+                invalid={invalidField === 'earliestLeave'}
+              />
+            </View>
+            <Pressable style={[styles.checkRow, { marginTop: 10 }]} onPress={() => setCanDriveOut(!canDriveOut)}>
+              <Text style={styles.checkbox}>{canDriveOut ? '☑' : '☐'}</Text>
+              <Text style={styles.checkLabel}>I can drive there</Text>
+            </Pressable>
+          </>
         )}
       </View>
-      {joinOutbound && (
-        <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
-          <TimeField label="Leave home from" value={outEarliest} onChange={setOutEarliest} />
-          <TimeField label="to" value={outLatest} onChange={setOutLatest} />
+      {showReturn && (
+        <View style={[{ marginTop: 10 }, joinReturn ? styles.legCard : undefined]}>
+          <Pressable style={styles.checkRow} onPress={() => setJoinReturn(!joinReturn)}>
+            <Text style={styles.checkbox}>{joinReturn ? '☑' : '☐'}</Text>
+            <Text style={styles.checkLabel}>Riding back</Text>
+          </Pressable>
+          {joinReturn && (
+            <>
+              <View style={{ marginTop: 10 }}>
+                <TimeField
+                  label="Be home by"
+                  value={homeBy}
+                  onChange={setHomeBy}
+                  invalid={invalidField === 'homeBy'}
+                />
+              </View>
+              <Pressable style={[styles.checkRow, { marginTop: 10 }]} onPress={() => setCanDriveRet(!canDriveRet)}>
+                <Text style={styles.checkbox}>{canDriveRet ? '☑' : '☐'}</Text>
+                <Text style={styles.checkLabel}>I can drive back</Text>
+              </Pressable>
+              <Pressable style={[styles.checkRow, { marginTop: 10 }]} onPress={() => setRetSame(!retSame)}>
+                <Text style={styles.checkbox}>{retSame ? '☑' : '☐'}</Text>
+                <Text style={styles.checkLabel}>Drop me off where I left from</Text>
+              </Pressable>
+              {!retSame && (
+                <AddressField
+                  label="Drop-off address coming back"
+                  query={retDestQuery}
+                  onQuery={onRetDestQuery}
+                  picked={retDest}
+                  onPick={onRetDest}
+                />
+              )}
+            </>
+          )}
         </View>
       )}
-      {showReturn && joinReturn && (
-        <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
-          <TimeField label="Be home by (from)" value={retEarliest} onChange={setRetEarliest} />
-          <TimeField label="to" value={retLatest} onChange={setRetLatest} />
-        </View>
-      )}
-      <Pressable style={[styles.checkRow, { marginTop: 14 }]} onPress={() => setCanDrive(!canDrive)}>
-        <Text style={styles.checkbox}>{canDrive ? '☑' : '☐'}</Text>
-        <Text style={styles.checkLabel}>I could drive</Text>
-      </Pressable>
-      {canDrive && (
-        <View style={{ marginTop: 8 }}>
+      {(canDriveOut || (showReturn && joinReturn && canDriveRet)) && (
+        <View style={{ marginTop: 12 }}>
           <Text style={styles.label}>Seats available for others</Text>
           <TextInput style={styles.input} keyboardType="number-pad" value={seats} onChangeText={setSeats} />
         </View>
@@ -201,26 +214,26 @@ export function GroupEventForm({
   const [dateStr, setDateStr] = useState(() => {
     if (inviteEvent) {
       // Times the invitee types must land on the EVENT's date, not tomorrow.
-      const iso = inviteEvent.out_arrival_earliest;
+      const iso = inviteEvent.out_arrive_by;
       return `${Number(iso.slice(5, 7))}/${Number(iso.slice(8, 10))}/${iso.slice(0, 4)}`;
     }
     return todayPlus1();
   });
-  const [arrEarliest, setArrEarliest] = useState('');
-  const [arrLatest, setArrLatest] = useState('');
-  const [retPickupEarliest, setRetPickupEarliest] = useState('');
-  const [retPickupLatest, setRetPickupLatest] = useState('');
+  const [arriveBy, setArriveBy] = useState<TimeInput>(EMPTY_TIME);
+  const [leaveThereAt, setLeaveThereAt] = useState<TimeInput>({ ...EMPTY_TIME, ap: 'PM' });
 
   const [homeQuery, setHomeQuery] = useState('');
   const [home, setHome] = useState<Location | null>(null);
-  const [outEarliest, setOutEarliest] = useState('');
-  const [outLatest, setOutLatest] = useState('');
-  const [retEarliest, setRetEarliest] = useState('');
-  const [retLatest, setRetLatest] = useState('');
-  const [canDrive, setCanDrive] = useState(false);
+  const [earliestLeave, setEarliestLeave] = useState<TimeInput>(EMPTY_TIME);
+  const [homeBy, setHomeBy] = useState<TimeInput>({ ...EMPTY_TIME, ap: 'PM' });
+  const [canDriveOut, setCanDriveOut] = useState(false);
+  const [canDriveRet, setCanDriveRet] = useState(false);
   const [seats, setSeats] = useState('1');
   const [joinOutbound, setJoinOutbound] = useState(true);
   const [joinReturn, setJoinReturn] = useState(false);
+  const [retSame, setRetSame] = useState(true);
+  const [retDestQuery, setRetDestQuery] = useState('');
+  const [retDest, setRetDest] = useState<Location | null>(null);
 
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -241,26 +254,31 @@ export function GroupEventForm({
 
   function buildParticipant(): ParticipantIn | null {
     if (!home) { setError('Set your home address'); return null; }
+    const joiningReturn = mode === 'create' ? (twoWay && joinReturn)
+      : mode === 'invite' ? (!!inviteEvent?.two_way && joinReturn)
+      : joinReturn;
+    const anyDriving = (joinOutbound && canDriveOut) || (joiningReturn && canDriveRet);
     const p: ParticipantIn = {
-      origin: home, can_drive: canDrive, seats: canDrive ? Math.max(1, parseInt(seats, 10) || 1) : 1,
+      origin: home,
+      can_drive_out: joinOutbound && canDriveOut,
+      can_drive_ret: joiningReturn && canDriveRet,
+      seats: anyDriving ? Math.max(1, parseInt(seats, 10) || 1) : 1,
       join_outbound: joinOutbound,
-      join_return: mode === 'create' ? (twoWay && joinReturn)
-        : mode === 'invite' ? (!!inviteEvent?.two_way && joinReturn)
-        : joinReturn,
+      join_return: joiningReturn,
     };
     if (p.join_outbound) {
-      const oe = toIso(dateStr, outEarliest);
-      const ol = toIso(dateStr, outLatest);
-      if (!oe || !ol) { setError('Enter a valid "leave home" time range'); return null; }
-      p.out_pickup_earliest = oe;
-      p.out_pickup_latest = ol;
+      const leave = timeInputToIso(dateStr, earliestLeave);
+      if (!leave) { setError('Enter the earliest time you can leave'); return null; }
+      p.out_earliest_leave = leave;
     }
     if (p.join_return) {
-      const re = toIso(dateStr, retEarliest);
-      const rl = toIso(dateStr, retLatest);
-      if (!re || !rl) { setError('Enter a valid "be home by" time range'); return null; }
-      p.ret_arrival_earliest = re;
-      p.ret_arrival_latest = rl;
+      const by = timeInputToIso(dateStr, homeBy);
+      if (!by) { setError('Enter the time you need to be home by'); return null; }
+      p.ret_home_by = by;
+      if (!retSame) {
+        if (!retDest) { setError('Pick your drop-off address for the way back'); return null; }
+        p.ret_destination = retDest;
+      }
     }
     return p;
   }
@@ -272,21 +290,18 @@ export function GroupEventForm({
   function buildCreateBody(): CreateGroupEventInput | null {
     setError(null);
     if (!dest) { setError('Search and choose a destination'); return null; }
-    const arrE = toIso(dateStr, arrEarliest);
-    const arrL = toIso(dateStr, arrLatest);
-    if (!arrE || !arrL) { setError('Enter a valid arrival time range'); return null; }
+    const arrive = timeInputToIso(dateStr, arriveBy);
+    if (!arrive) { setError('Enter the arrive-by time'); return null; }
     const participant = buildParticipant();
     if (!participant) return null;
     const body: CreateGroupEventInput = {
       owner, group_id: shareGroupId, title: title.trim() || null, destination: dest, days,
-      two_way: twoWay, out_arrival_earliest: arrE, out_arrival_latest: arrL, participant,
+      two_way: twoWay, out_arrive_by: arrive, participant,
     };
     if (twoWay) {
-      const rpE = toIso(dateStr, retPickupEarliest);
-      const rpL = toIso(dateStr, retPickupLatest);
-      if (!rpE || !rpL) { setError('Enter a valid return departure time range'); return null; }
-      body.ret_pickup_earliest = rpE;
-      body.ret_pickup_latest = rpL;
+      const leaveAt = timeInputToIso(dateStr, leaveThereAt);
+      if (!leaveAt) { setError('Enter the time the event lets out'); return null; }
+      body.ret_leave_at = leaveAt;
     }
     return body;
   }
@@ -416,11 +431,23 @@ export function GroupEventForm({
                 <Text style={styles.reviewLine}>
                   📅 {dateStr}{days.length > 0 ? ` · repeats ${days.map((d) => DAY_NAMES[d]).join(', ')}` : ' · one-time'}
                 </Text>
-                <Text style={styles.reviewLine}>Arrive {arrEarliest || '—'}–{arrLatest || '—'}</Text>
-                {twoWay && <Text style={styles.reviewLine}>Return: leave {retPickupEarliest || '—'}–{retPickupLatest || '—'}</Text>}
                 <Text style={styles.reviewLine}>
-                  🏠 {home?.label || '—'} · {canDrive ? `could drive (${seats} seats)` : "can't drive"}
+                  Arrive by {arriveBy.text ? `${arriveBy.text} ${arriveBy.ap}` : '—'}
                 </Text>
+                {twoWay && (
+                  <Text style={styles.reviewLine}>
+                    Heads home at {leaveThereAt.text ? `${leaveThereAt.text} ${leaveThereAt.ap}` : '—'}
+                  </Text>
+                )}
+                <Text style={styles.reviewLine}>
+                  🏠 {home?.label || '—'}
+                  {canDriveOut || canDriveRet
+                    ? ` · can drive ${canDriveOut && canDriveRet ? 'both ways' : canDriveOut ? 'there' : 'back'} (${seats} seats)`
+                    : " · can't drive"}
+                </Text>
+                {twoWay && joinReturn && !retSame && retDest && (
+                  <Text style={styles.reviewLine}>↩ Dropped at {retDest.label || 'a different address'}</Text>
+                )}
                 <Text style={styles.reviewLine}>
                   {shareGroupId
                     ? `👪 Posted to ${groups.find((g) => g.id === shareGroupId)?.name ?? 'a group'}`
@@ -490,32 +517,41 @@ export function GroupEventForm({
                   </Pressable>
                 ))}
               </View>
-              <View style={{ flexDirection: 'row', gap: 10, marginTop: 12 }}>
-                <TimeField label="Arrive by (from)" value={arrEarliest} onChange={setArrEarliest} />
-                <TimeField label="to" value={arrLatest} onChange={setArrLatest} />
+              <View style={{ marginTop: 12 }}>
+                <TimeField label="Everyone should arrive by" value={arriveBy} onChange={setArriveBy} />
               </View>
               <Pressable style={[styles.checkRow, { marginTop: 14 }]} onPress={() => setTwoWay(!twoWay)}>
                 <Text style={styles.checkbox}>{twoWay ? '☑' : '☐'}</Text>
                 <Text style={styles.checkLabel}>Two-way (also need a ride back)</Text>
               </Pressable>
               {twoWay && (
-                <View style={{ flexDirection: 'row', gap: 10, marginTop: 8 }}>
-                  <TimeField label="Leave there from" value={retPickupEarliest} onChange={setRetPickupEarliest} />
-                  <TimeField label="to" value={retPickupLatest} onChange={setRetPickupLatest} />
+                <View style={{ marginTop: 8 }}>
+                  <TimeField label="The event lets out at" value={leaveThereAt} onChange={setLeaveThereAt} />
                 </View>
               )}
               <Text style={[styles.sectionLabel]}>Your own participation</Text>
             </>
           )}
-          <ParticipantFields
-            homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
-            outEarliest={outEarliest} setOutEarliest={setOutEarliest} outLatest={outLatest} setOutLatest={setOutLatest}
-            retEarliest={retEarliest} setRetEarliest={setRetEarliest} retLatest={retLatest} setRetLatest={setRetLatest}
-            canDrive={canDrive} setCanDrive={setCanDrive} seats={seats} setSeats={setSeats}
-            joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
-            joinReturn={joinReturn} setJoinReturn={setJoinReturn}
-            showReturn={mode === 'create' ? twoWay : mode === 'invite' ? !!inviteEvent?.two_way : true}
-          />
+          {mode === 'create' && <Text style={styles.sectionLabel}>Your own participation</Text>}
+          <View style={{ marginTop: 8 }}>
+            <AddressField label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery} picked={home} onPick={setHome} />
+          </View>
+          <View style={{ marginTop: 12 }}>
+            <ParticipantFields
+              homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
+              earliestLeave={earliestLeave} setEarliestLeave={setEarliestLeave}
+              homeBy={homeBy} setHomeBy={setHomeBy}
+              canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
+              canDriveRet={canDriveRet} setCanDriveRet={setCanDriveRet}
+              seats={seats} setSeats={setSeats}
+              joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
+              joinReturn={joinReturn} setJoinReturn={setJoinReturn}
+              retSame={retSame} setRetSame={setRetSame}
+              retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
+              retDest={retDest} onRetDest={setRetDest}
+              showReturn={mode === 'create' ? twoWay : mode === 'invite' ? !!inviteEvent?.two_way : true}
+            />
+          </View>
           {error && <Text style={styles.error}>{error}</Text>}
           <Pressable
             onPress={mode === 'create' ? advanceToShare : mode === 'invite' ? submitInvite : submitJoin}
@@ -576,5 +612,9 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#c7d2fe', marginTop: 6,
   },
   reviewTitle: { fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#3730a3', marginBottom: 6 },
+  legCard: {
+    backgroundColor: '#f8fafc', borderRadius: 12, padding: 12,
+    borderWidth: 1, borderColor: '#e2e8f0',
+  },
   reviewLine: { fontSize: 14, color: '#4338ca', marginTop: 3, lineHeight: 20 },
 });

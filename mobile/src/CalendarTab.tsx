@@ -38,7 +38,7 @@ function buildGrid(monthStart: Date): Date[] {
 
 function eventOccursOn(e: GroupEvent, date: Date): boolean {
   if (e.days.length === 0) {
-    const iso = e.out_arrival_earliest;
+    const iso = e.out_arrive_by;
     return Number(iso.slice(0, 4)) === date.getFullYear()
       && Number(iso.slice(5, 7)) - 1 === date.getMonth()
       && Number(iso.slice(8, 10)) === date.getDate();
@@ -50,7 +50,7 @@ function eventOccursOn(e: GroupEvent, date: Date): boolean {
  * Uses the shared arrive-by upper bound (or the return departure's, if
  * two-way — the day isn't over until the ride home leaves). */
 function eventTimePassedOn(e: GroupEvent, date: Date): boolean {
-  const t = (e.two_way && e.ret_pickup_latest ? e.ret_pickup_latest : e.out_arrival_latest).slice(11);
+  const t = (e.two_way && e.ret_leave_at ? e.ret_leave_at : e.out_arrive_by).slice(11);
   const [h, m, s] = t.split(':').map(Number);
   const at = new Date(date.getFullYear(), date.getMonth(), date.getDate(), h, m, s || 0);
   return at.getTime() < Date.now();
@@ -99,7 +99,7 @@ export function CalendarTab({
 
   const selectedEvents = (eventsByDate.get(selectedDate.toDateString()) ?? [])
     .slice()
-    .sort((a, b) => a.out_arrival_earliest.slice(11, 16).localeCompare(b.out_arrival_earliest.slice(11, 16)));
+    .sort((a, b) => a.out_arrive_by.slice(11, 16).localeCompare(b.out_arrive_by.slice(11, 16)));
   const upcomingEvents = selectedEvents.filter((e) => !eventTimePassedOn(e, selectedDate));
   const pastSelectedEvents = selectedEvents.filter((e) => eventTimePassedOn(e, selectedDate));
 
@@ -221,11 +221,11 @@ function EventListRow({
           </Text>
         )}
         <Text style={[styles.eventTime, past && styles.eventTextPast]}>
-          Arrive {hhmm(e.out_arrival_earliest)}–{hhmm(e.out_arrival_latest)}
-          {e.two_way && e.ret_pickup_earliest ? ` · back from ${hhmm(e.ret_pickup_earliest)}` : ''}
+          Arrive by {hhmm(e.out_arrive_by)}
+          {e.two_way && e.ret_leave_at ? ` · heads home ${hhmm(e.ret_leave_at)}` : ''}
         </Text>
         <Text style={[styles.eventTime, past && styles.eventTextPast]} numberOfLines={1}>
-          {joined} famil{joined === 1 ? 'y' : 'ies'}{mine?.can_drive ? ' · you could drive' : ''}
+          {joined} famil{joined === 1 ? 'y' : 'ies'}{mine?.can_drive_out || mine?.can_drive_ret ? ' · you could drive' : ''}
         </Text>
       </View>
       <Text style={[styles.eventStatus, { color: past ? '#94a3b8' : '#3B6FF0' }]}>

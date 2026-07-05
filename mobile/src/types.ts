@@ -184,12 +184,13 @@ export interface Group {
  * those are server-assigned. Used for create/join/redeem/update-participation. */
 export interface ParticipantIn {
   origin: Location;
-  out_pickup_earliest?: string | null;
-  out_pickup_latest?: string | null;
-  ret_arrival_earliest?: string | null;
-  ret_arrival_latest?: string | null;
-  can_drive?: boolean;
-  prefers_to_drive?: boolean;
+  out_earliest_leave?: string | null; // ISO — required to join the outbound leg
+  ret_home_by?: string | null;        // ISO — required to join the return leg
+  ret_destination?: Location | null;  // return drop-off; null = same as origin
+  can_drive_out?: boolean;            // driving is per LEG — there vs back
+  prefers_drive_out?: boolean;
+  can_drive_ret?: boolean;
+  prefers_drive_ret?: boolean;
   seats?: number;
   share_ok?: boolean;
   join_outbound?: boolean;
@@ -205,12 +206,13 @@ export interface Participant {
   owner: string;
   username: string | null;
   origin: Location;
-  out_pickup_earliest: string | null;
-  out_pickup_latest: string | null;
-  ret_arrival_earliest: string | null;
-  ret_arrival_latest: string | null;
-  can_drive: boolean;
-  prefers_to_drive: boolean;
+  out_earliest_leave: string | null;
+  ret_home_by: string | null;
+  ret_destination: Location | null;  // null = dropped at their origin
+  can_drive_out: boolean;
+  prefers_drive_out: boolean;
+  can_drive_ret: boolean;
+  prefers_drive_ret: boolean;
   seats: number;
   share_ok: boolean;
   join_outbound: boolean;
@@ -240,11 +242,12 @@ export interface GroupEvent {
   destination: Location;
   days: number[]; // [] = one-time, else weekday set (0=Sun..6=Sat)
   two_way: boolean;
-  out_arrival_earliest: string;
-  out_arrival_latest: string;
-  ret_pickup_earliest: string | null; // set only when two_way
-  ret_pickup_latest: string | null;
+  out_arrive_by: string;              // the single shared "be there by" time
+  ret_leave_at: string | null;        // when the event lets out (two_way only)
   invite_code: string;
+  // False when this event was posted to a group you belong to but you
+  // haven't joined (yet) — rendered as an invitation card.
+  joined: boolean;
   participants: Participant[];
   availability: AvailabilityEntry[]; // every per-date drive answer on this event
 }

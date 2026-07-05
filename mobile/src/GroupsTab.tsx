@@ -6,6 +6,7 @@
  * screen is just the group itself: create, join, view members, leave.
  */
 
+import * as Clipboard from 'expo-clipboard';
 import { useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
@@ -59,7 +60,7 @@ function GroupDetail({
           <Text style={styles.mintedLabel}>Invite code</Text>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
             <Text style={styles.mintedCode}>{group.invite_code}</Text>
-            <Pressable onPress={() => { setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+            <Pressable onPress={async () => { await Clipboard.setStringAsync(group.invite_code); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
               <Text style={styles.linkText}>{copied ? 'Copied ✓' : 'Copy'}</Text>
             </Pressable>
             <Pressable onPress={share}>

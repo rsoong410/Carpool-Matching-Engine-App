@@ -524,11 +524,11 @@ export default function App() {
       if (!mine) return [];
       const occursTomorrow = ge.days.length > 0
         ? ge.days.includes(dow)
-        : ge.out_arrival_earliest.slice(0, 10) === iso;
+        : ge.out_arrive_by.slice(0, 10) === iso;
       if (!occursTomorrow) return [];
       const ans = ge.availability.find((a) => a.owner === ownerId && a.occ_date === iso);
       if (ans && ans.state !== 'unsure') return []; // already answered firmly
-      if (!mine.can_drive && ans?.state !== 'unsure') return [];
+      if (!mine.can_drive_out && !mine.can_drive_ret && ans?.state !== 'unsure') return [];
       return [{ ge, iso }];
     });
   }, [groupEvents, ownerId]);
@@ -833,7 +833,7 @@ export default function App() {
                     <Text style={styles.geMeta} numberOfLines={1}>
                       {ge.days.length > 0 ? `Repeats ${ge.days.map((d) => DAY_NAMES[d]).join(', ')}` : 'One-time'}
                       {' · '}{joined} famil{joined === 1 ? 'y' : 'ies'}
-                      {mine?.can_drive ? ' · you could drive' : ''}
+                      {mine?.can_drive_out || mine?.can_drive_ret ? ' · you could drive' : ''}
                     </Text>
                   </View>
                   <Pressable onPress={() => setGeDetailId(ge.id)} hitSlop={8}>
