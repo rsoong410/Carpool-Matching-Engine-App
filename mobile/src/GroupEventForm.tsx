@@ -18,7 +18,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useRef, useState } from 'react';
 import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, redeemGroupEvent, respondEventInvite } from './api';
+import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, joinGroupEvent, redeemGroupEvent, respondEventInvite } from './api';
 import { avatarColor, DAY_NAMES } from './theme';
 import { EMPTY_TIME, TimeField, TimeInput, timeInputToIso } from './TimeField';
 import { Friend, Group, GroupEvent, Location, ParticipantIn } from './types';
@@ -237,10 +237,11 @@ export function GroupEventForm({
   onClose,
 }: {
   owner: string;
-  // 'create' a new event, 'join' one by code, or accept a friend's 'invite'
-  // (the invite row is the authorization — no code, no spine to fill in,
-  // just your own participation).
-  mode: 'create' | 'join' | 'invite';
+  // 'create' a new event, 'join' one by code, accept a friend's 'invite'
+  // (the invite row is the authorization), or join a 'broadcast' — an event
+  // posted to a group you belong to (membership is the authorization). The
+  // last two reuse `inviteEvent` as the target event.
+  mode: 'create' | 'join' | 'invite' | 'broadcast';
   groupId?: string | null;
   // For the Share step (create mode): the creator's friends (multi-select
   // direct invites) and groups (post the event to one). Empty lists just
@@ -367,7 +368,7 @@ export function GroupEventForm({
   function buildParticipant(): ParticipantIn | null {
     if (!home) { flagField('home', 'Set your home address'); return null; }
     const joiningReturn = mode === 'create' ? (twoWay && joinReturn)
-      : mode === 'invite' ? (!!inviteEvent?.two_way && joinReturn)
+      : (mode === 'invite' || mode === 'broadcast') ? (!!inviteEvent?.two_way && joinReturn)
       : joinReturn;
     const anyDriving = (joinOutbound && canDriveOut) || (joiningReturn && canDriveRet);
     const p: ParticipantIn = {
@@ -470,8 +471,12 @@ export function GroupEventForm({
     if (!participant) return;
     setSubmitting(true);
     try {
-      const ge = await respondEventInvite(owner, inviteEvent.id, 'accept', participant);
-      if (ge) onDone(ge);
+      if (mode === 'broadcast') {
+        onDone(await joinGroupEvent(owner, inviteEvent.id, participant));
+      } else {
+        const ge = await respondEventInvite(owner, inviteEvent.id, 'accept', participant);
+        if (ge) onDone(ge);
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -485,7 +490,7 @@ export function GroupEventForm({
         <View style={styles.handleRow}>
           <Text style={styles.title}>
             {mode === 'join' ? 'Join with a code'
-              : mode === 'invite' ? 'Join this event'
+              : mode === 'invite' || mode === 'broadcast' ? 'Join this event'
               : page === 'form' ? 'New event'
               : page === 'share' ? 'Share it'
               : 'Review'}
@@ -633,7 +638,7 @@ export function GroupEventForm({
           )}
           {(mode !== 'create' || page === 'form') && (
             <>
-          {mode === 'invite' && inviteEvent && (
+          {(mode === 'invite' || mode === 'broadcast') && inviteEvent && (
             <View style={styles.reviewCard}>
               <Text style={styles.reviewTitle}>
                 {inviteEvent.title || inviteEvent.destination.label || 'Group event'}
@@ -731,12 +736,12 @@ export function GroupEventForm({
               retSame={retSame} setRetSame={setRetSame}
               retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
               retDest={retDest} onRetDest={setRetDest}
-              showReturn={mode === 'create' ? twoWay : mode === 'invite' ? !!inviteEvent?.two_way : true}
+              showReturn={mode === 'create' ? twoWay : mode === 'invite' || mode === 'broadcast' ? !!inviteEvent?.two_way : true}
             />
           </View>
           {error && <Text style={styles.error}>{error}</Text>}
           <Pressable
-            onPress={mode === 'create' ? advanceToShare : mode === 'invite' ? submitInvite : submitJoin}
+            onPress={mode === 'create' ? advanceToShare : mode === 'invite' || mode === 'broadcast' ? submitInvite : submitJoin}
             disabled={submitting}
             style={[styles.submitBtn, submitting && { opacity: 0.6 }]}
           >

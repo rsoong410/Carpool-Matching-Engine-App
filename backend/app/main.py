@@ -553,6 +553,14 @@ class AvailabilityOut(BaseModel):
     state: str  # 'yes' | 'no' | 'unsure'
 
 
+class ExceptionOut(BaseModel):
+    """One family's per-date drop-out — see occurrence_exceptions."""
+
+    owner: str
+    occ_date: str
+    leg: str  # 'outbound' | 'return' | 'both'
+
+
 class GroupEventOut(BaseModel):
     id: str
     group_id: str | None = None
@@ -568,10 +576,11 @@ class GroupEventOut(BaseModel):
     # they haven't joined (yet) — the client renders those as invitations.
     joined: bool = True
     participants: list[ParticipantOut] = []
-    # Every per-date drive answer on this event — shipped with the payload so
-    # the client can compute its own "can you drive tomorrow?" prompt without
-    # any new polling.
+    # Every per-date drive answer and drop-out on this event — shipped with
+    # the payload so the client renders its occurrence calendar (and the
+    # "can you drive tomorrow?" prompt) without any new polling.
     availability: list[AvailabilityOut] = []
+    exceptions: list[ExceptionOut] = []
 
 
 class GroupEventsResponse(BaseModel):
@@ -608,6 +617,10 @@ def _group_event_out(row, joined: bool = True) -> GroupEventOut:
         availability=[
             AvailabilityOut(owner=a["owner"], occ_date=a["occ_date"], state=a["state"])
             for a in db.list_availability(row["id"])
+        ],
+        exceptions=[
+            ExceptionOut(owner=x["owner"], occ_date=x["occ_date"], leg=x["leg"])
+            for x in db.list_exceptions(row["id"])
         ],
     )
 

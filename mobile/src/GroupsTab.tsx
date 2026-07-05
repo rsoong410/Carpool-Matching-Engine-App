@@ -307,6 +307,7 @@ export function GroupsTab({
           onClose={() => setViewingGe(null)}
           onEditMine={() => setEditingGe(liveViewingGe)}
           onLeave={async () => { await onLeaveGroupEvent(liveViewingGe.id); setViewingGe(null); }}
+          onEventChanged={onGroupEventChanged}
         />
       )}
       {editingGe && (

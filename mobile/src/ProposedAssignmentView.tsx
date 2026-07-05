@@ -131,43 +131,86 @@ export function ProposedLegView({
   );
 }
 
-/** The full propose+review flow for a group event: a "Propose" button (or,
- * once a proposal exists, "Re-propose") plus both legs' review cards. */
+/** The current driver assignment for both legs — maintained automatically
+ * by the server whenever anything changes (joins, edits, availability),
+ * so there's no "run the algorithm" button. What YOU control is raising
+ * your hand: "Volunteer to drive" per leg, which the solver honors
+ * outright when your schedule works. */
 export function ProposedAssignmentSection({
   outbound,
   returnLeg,
   meId,
-  proposing,
   respondingId,
-  onPropose,
   onRespond,
+  twoWay = false,
+  volunteeringOut = false,
+  volunteeringRet = false,
+  volunteerBusy = false,
+  onVolunteer = null,
 }: {
   outbound: ProposedLeg | null;
   returnLeg: ProposedLeg | null;
   meId: string;
-  proposing: boolean;
   respondingId: string | null;
-  onPropose: () => void;
   onRespond: (assignmentId: string, decision: 'accept' | 'decline') => void;
+  twoWay?: boolean;
+  volunteeringOut?: boolean;
+  volunteeringRet?: boolean;
+  volunteerBusy?: boolean;
+  onVolunteer?: ((leg: 'outbound' | 'return', volunteering: boolean) => void) | null;
 }) {
   const hasProposal = !!outbound || !!returnLeg;
   return (
     <View style={{ marginTop: 16 }}>
-      <Pressable onPress={onPropose} disabled={proposing} style={[styles.proposeBtn, proposing && { opacity: 0.6 }]}>
-        {proposing ? <ActivityIndicator color="#fff" /> : (
-          <Text style={styles.proposeBtnText}>{hasProposal ? 'Re-run assignment' : 'Propose who drives'}</Text>
-        )}
-      </Pressable>
-      <ProposedLegView title="Outbound" leg={outbound} meId={meId} respondingId={respondingId} onRespond={onRespond} />
-      <ProposedLegView title="Return" leg={returnLeg} meId={meId} respondingId={respondingId} onRespond={onRespond} />
+      <Text style={styles.sectionHeading}>Who's driving</Text>
+      <Text style={styles.sectionSub}>
+        The app assigns drivers automatically from everyone's schedule — the
+        plan updates itself as people join or answers change.
+      </Text>
+      {onVolunteer && (
+        <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+          <Pressable
+            onPress={() => onVolunteer('outbound', !volunteeringOut)}
+            disabled={volunteerBusy}
+            style={[styles.volunteerBtn, volunteeringOut && styles.volunteerBtnOn, volunteerBusy && { opacity: 0.6 }]}
+          >
+            <Text style={[styles.volunteerText, volunteeringOut && styles.volunteerTextOn]}>
+              {volunteeringOut ? '🙋 Volunteering to drive there ✓' : '🙋 Volunteer to drive there'}
+            </Text>
+          </Pressable>
+          {twoWay && (
+            <Pressable
+              onPress={() => onVolunteer('return', !volunteeringRet)}
+              disabled={volunteerBusy}
+              style={[styles.volunteerBtn, volunteeringRet && styles.volunteerBtnOn, volunteerBusy && { opacity: 0.6 }]}
+            >
+              <Text style={[styles.volunteerText, volunteeringRet && styles.volunteerTextOn]}>
+                {volunteeringRet ? '🙋 Driving back ✓' : '🙋 Volunteer to drive back'}
+              </Text>
+            </Pressable>
+          )}
+        </View>
+      )}
+      {!hasProposal && (
+        <Text style={styles.sectionSub}>No plan yet — it appears once someone who can drive joins.</Text>
+      )}
+      <ProposedLegView title="Getting there" leg={outbound} meId={meId} respondingId={respondingId} onRespond={onRespond} />
+      <ProposedLegView title="Heading home" leg={returnLeg} meId={meId} respondingId={respondingId} onRespond={onRespond} />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
   title: { fontSize: 13, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700', textTransform: 'uppercase', letterSpacing: 0.5, marginBottom: 6 },
-  proposeBtn: { backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
-  proposeBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  sectionHeading: { fontSize: 15, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  sectionSub: { fontSize: 13, color: '#64748b', marginTop: 4, lineHeight: 19 },
+  volunteerBtn: {
+    flex: 1, borderWidth: 1.5, borderColor: '#e2e8f0', borderRadius: 12,
+    paddingVertical: 10, paddingHorizontal: 8, alignItems: 'center', backgroundColor: '#fff',
+  },
+  volunteerBtnOn: { borderColor: '#16a34a', backgroundColor: '#f0fdf4' },
+  volunteerText: { fontSize: 13, color: '#334155', fontFamily: 'Nunito_700Bold', fontWeight: '700', textAlign: 'center' },
+  volunteerTextOn: { color: '#15803d' },
   card: { backgroundColor: '#f8fafc', borderRadius: 10, padding: 12, marginTop: 8 },
   driverLine: { fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
   riderLine: { fontSize: 13, color: '#334155', marginTop: 2 },

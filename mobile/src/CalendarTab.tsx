@@ -15,28 +15,11 @@
 import { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { MonthGrid, sameDay } from './MonthGrid';
 import { DAY_NAMES, ICON_DEST, MONTH_NAMES } from './theme';
 import { GroupEvent } from './types';
 
-function startOfMonth(d: Date): Date {
-  return new Date(d.getFullYear(), d.getMonth(), 1);
-}
-function addMonths(d: Date, n: number): Date {
-  return new Date(d.getFullYear(), d.getMonth() + n, 1);
-}
-function sameDay(a: Date, b: Date): boolean {
-  return a.getFullYear() === b.getFullYear() && a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
-}
-/** 42 cells (6 full weeks), starting from the Sunday on/before the 1st —
- * enough to cover any month with leading/trailing days from neighbors,
- * the standard fixed-height calendar grid layout. */
-function buildGrid(monthStart: Date): Date[] {
-  const gridStart = new Date(monthStart.getFullYear(), monthStart.getMonth(), 1 - monthStart.getDay());
-  return Array.from({ length: 42 }, (_, i) =>
-    new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i));
-}
-
-function eventOccursOn(e: GroupEvent, date: Date): boolean {
+export function eventOccursOn(e: GroupEvent, date: Date): boolean {
   if (e.days.length === 0) {
     const iso = e.out_arrive_by;
     return Number(iso.slice(0, 4)) === date.getFullYear()
@@ -82,22 +65,9 @@ export function CalendarTab({
   onSelectEvent: (event: GroupEvent) => void;
 }) {
   const today = useMemo(() => new Date(), []);
-  const [visibleMonth, setVisibleMonth] = useState(() => startOfMonth(today));
   const [selectedDate, setSelectedDate] = useState(today);
 
-  const grid = useMemo(() => buildGrid(visibleMonth), [visibleMonth]);
-  // Which events fall on each grid date — computed once per month render,
-  // not per cell, since `events` is the same small list for every cell.
-  const eventsByDate = useMemo(() => {
-    const map = new Map<string, GroupEvent[]>();
-    grid.forEach((d) => {
-      const matches = events.filter((e) => eventOccursOn(e, d));
-      if (matches.length) map.set(d.toDateString(), matches);
-    });
-    return map;
-  }, [grid, events]);
-
-  const selectedEvents = (eventsByDate.get(selectedDate.toDateString()) ?? [])
+  const selectedEvents = events.filter((e) => eventOccursOn(e, selectedDate))
     .slice()
     .sort((a, b) => a.out_arrive_by.slice(11, 16).localeCompare(b.out_arrive_by.slice(11, 16)));
   const upcomingEvents = selectedEvents.filter((e) => !eventTimePassedOn(e, selectedDate));
@@ -105,70 +75,12 @@ export function CalendarTab({
 
   return (
     <View style={styles.wrap}>
-      <View style={styles.monthHeader}>
-        <Pressable onPress={() => setVisibleMonth((m) => addMonths(m, -1))} hitSlop={10} style={styles.monthNavBtn}>
-          <Text style={styles.monthNavText}>‹</Text>
-        </Pressable>
-        <Text style={styles.monthTitle}>
-          {MONTH_NAMES[visibleMonth.getMonth()]} {visibleMonth.getFullYear()}
-        </Text>
-        <Pressable onPress={() => setVisibleMonth((m) => addMonths(m, 1))} hitSlop={10} style={styles.monthNavBtn}>
-          <Text style={styles.monthNavText}>›</Text>
-        </Pressable>
-        {!sameDay(visibleMonth, startOfMonth(today)) && (
-          <Pressable
-            onPress={() => { setVisibleMonth(startOfMonth(today)); setSelectedDate(today); }}
-            hitSlop={8}
-            style={styles.todayBtn}
-          >
-            <Text style={styles.todayBtnText}>Today</Text>
-          </Pressable>
-        )}
-      </View>
-
-      <View style={styles.weekdayRow}>
-        {DAY_NAMES.map((d) => (
-          <Text key={d} style={styles.weekdayLabel}>{d[0]}</Text>
-        ))}
-      </View>
-
-      <View style={styles.grid}>
-        {grid.map((date) => {
-          const inMonth = date.getMonth() === visibleMonth.getMonth();
-          const isToday = sameDay(date, today);
-          const isSelected = sameDay(date, selectedDate);
-          const dayEvents = eventsByDate.get(date.toDateString()) ?? [];
-          return (
-            <Pressable
-              key={date.toDateString()}
-              onPress={() => setSelectedDate(date)}
-              style={styles.dayCell}
-            >
-              <View style={[
-                styles.dayNumWrap,
-                isSelected && styles.dayNumWrapSelected,
-                !isSelected && isToday && styles.dayNumWrapToday,
-              ]}
-              >
-                <Text style={[
-                  styles.dayNum,
-                  !inMonth && styles.dayNumOutside,
-                  isSelected && styles.dayNumSelected,
-                  !isSelected && isToday && styles.dayNumToday,
-                ]}
-                >
-                  {date.getDate()}
-                </Text>
-              </View>
-              <View style={styles.dotsRow}>
-                {dayDotColors(dayEvents, date).map((color, i) => (
-                  <View key={i} style={[styles.dot, { backgroundColor: color }]} />
-                ))}
-              </View>
-            </Pressable>
-          );
-        })}
-      </View>
+      <MonthGrid
+        dotsForDate={(date) => dayDotColors(events.filter((e) => eventOccursOn(e, date)), date)}
+        onPressDay={setSelectedDate}
+        selectedDate={selectedDate}
+        onToday={() => setSelectedDate(today)}
+      />
 
       <ScrollView style={styles.dayList} contentContainerStyle={{ paddingBottom: 24 }}>
         <Text style={styles.dayListTitle}>

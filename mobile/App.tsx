@@ -40,6 +40,7 @@ import {
   getChats,
   createGroup,
   getProfile,
+  deleteGroupEvent,
   getGroupEventAssignments,
   inviteFriend,
   leaveGroupEvent,
@@ -324,6 +325,8 @@ export default function App() {
   const [geDetailId, setGeDetailId] = useState<string | null>(null);
   const [geEditing, setGeEditing] = useState<GroupEvent | null>(null);
   const [acceptingInvite, setAcceptingInvite] = useState<EventInvite | null>(null);
+  // A group-posted event the user is joining from its invitation card.
+  const [joiningBroadcast, setJoiningBroadcast] = useState<GroupEvent | null>(null);
 
   // Open chat thread — a persistent conversation keyed by the OTHER ACCOUNT,
   // not by any single ride request.
@@ -851,8 +854,35 @@ export default function App() {
           </View>
         ) : (
           <>
+            {groupEvents.some((g) => !g.joined) && (
+              <>
+                <Text style={styles.sectionTitle}>From your groups</Text>
+                {groupEvents.filter((g) => !g.joined).map((ge) => (
+                  <View key={ge.id} style={styles.inviteCardGe}>
+                    <Text style={styles.inviteCardGeTitle} numberOfLines={1}>
+                      {ge.title || (ge.destination.label ?? '').split(',')[0] || 'An event'}
+                    </Text>
+                    <Text style={styles.inviteCardGeSub} numberOfLines={2}>
+                      Posted to your group · {ge.participants.filter((p) => p.status === 'joined').length} famil
+                      {ge.participants.filter((p) => p.status === 'joined').length === 1 ? 'y' : 'ies'} in so far
+                    </Text>
+                    <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                      <Pressable
+                        onPress={() => setGroupEvents((cur) => cur.filter((g) => g.id !== ge.id))}
+                        style={styles.drivePromptNo}
+                      >
+                        <Text style={styles.drivePromptNoText}>Not now</Text>
+                      </Pressable>
+                      <Pressable onPress={() => setJoiningBroadcast(ge)} style={styles.drivePromptYes}>
+                        <Text style={styles.drivePromptYesText}>Join ›</Text>
+                      </Pressable>
+                    </View>
+                  </View>
+                ))}
+              </>
+            )}
             <Text style={styles.sectionTitle}>Your events</Text>
-            {groupEvents.map((ge) => {
+            {groupEvents.filter((g) => g.joined).map((ge) => {
               const joined = ge.participants.filter((p) => p.status === 'joined').length;
               const mine = ge.participants.find((p) => p.owner === ownerId && p.status === 'joined');
               const isSel = ge.id === selectedGeId;
@@ -1028,6 +1058,20 @@ export default function App() {
           onDone={(ge) => { upsertGroupEvent(ge); setJoinOpen(false); setSelectedGeId(ge.id); }}
         />
       )}
+      {joiningBroadcast && ownerId && (
+        <GroupEventForm
+          owner={ownerId}
+          mode="broadcast"
+          inviteEvent={joiningBroadcast}
+          prefillHome={home}
+          onClose={() => setJoiningBroadcast(null)}
+          onDone={(ge) => {
+            upsertGroupEvent(ge);
+            setJoiningBroadcast(null);
+            setSelectedGeId(ge.id);
+          }}
+        />
+      )}
       {acceptingInvite && ownerId && (
         <GroupEventForm
           owner={ownerId}
@@ -1049,6 +1093,17 @@ export default function App() {
           onClose={() => setGeDetailId(null)}
           onEditMine={() => setGeEditing(liveGeDetail)}
           onLeave={async () => { await doLeaveGroupEvent(liveGeDetail.id); setGeDetailId(null); }}
+          onEventChanged={upsertGroupEvent}
+          onDelete={liveGeDetail.owner === ownerId ? async () => {
+            try {
+              await deleteGroupEvent(ownerId, liveGeDetail.id);
+              setGroupEvents((cur) => cur.filter((g) => g.id !== liveGeDetail.id));
+              setGeDetailId(null);
+              setSelectedGeId((cur) => (cur === liveGeDetail.id ? null : cur));
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            }
+          } : null}
         />
       )}
       {geEditing && ownerId && (

@@ -234,6 +234,13 @@ export interface AvailabilityEntry {
   state: 'yes' | 'no' | 'unsure';
 }
 
+/** One family's per-date drop-out ("not this Tuesday"). */
+export interface ExceptionEntry {
+  owner: string;
+  occ_date: string;
+  leg: 'outbound' | 'return' | 'both';
+}
+
 export interface GroupEvent {
   id: string;
   group_id: string | null;
@@ -250,6 +257,7 @@ export interface GroupEvent {
   joined: boolean;
   participants: Participant[];
   availability: AvailabilityEntry[]; // every per-date drive answer on this event
+  exceptions: ExceptionEntry[];      // every per-date drop-out on this event
 }
 
 /** A friend shared an event straight to you — preview it, then accept with

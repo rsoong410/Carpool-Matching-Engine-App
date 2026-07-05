@@ -1,18 +1,38 @@
 /**
- * Group event detail — the shared spine (destination, days, windows) plus
- * every participant's own join: origin, whether they could drive, and which
- * leg(s) they're in. No one here has a "role" yet — an algorithm proposes
- * who actually drives once enough people have joined (a later phase); this
- * screen just shows/edits/leaves your own participation.
+ * Group event detail — the shared plan (place, days, times) plus every
+ * family's own participation, an occurrence CALENDAR (tap a date to skip it
+ * or answer "can you drive that day?"), and the current driver assignment
+ * (maintained automatically by the server — nobody runs the algorithm by
+ * hand; you can volunteer to drive a leg instead).
  */
 
+import * as Clipboard from 'expo-clipboard';
 import { useEffect, useState } from 'react';
-import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, View } from 'react-native';
 
-import { clearAvailability, getGroupEventAssignments, proposeGroupEvent, respondAssignment, setAvailability, skipOccurrence, unskipOccurrence } from './api';
+import {
+  clearAvailability,
+  deleteGroupEvent,
+  getGroupEventAssignments,
+  respondAssignment,
+  setAvailability,
+  skipOccurrence,
+  unskipOccurrence,
+  volunteerToDrive,
+} from './api';
+import { MonthGrid } from './MonthGrid';
 import { ProposedAssignmentSection } from './ProposedAssignmentView';
 import { hhmm } from './theme';
-import { AvailabilityEntry, GroupEvent, Participant, ProposedLeg } from './types';
+import { GroupEvent, Participant, ProposedLeg } from './types';
+
+/** The short, human name of where this event happens — the title if the
+ * creator gave one, else just the first component of the geocoded address
+ * ("McLean High School", not five comma-separated jurisdiction levels). */
+export function eventPlaceName(e: GroupEvent): string {
+  if (e.title?.trim()) return e.title.trim();
+  const label = e.destination.label ?? '';
+  return label.split(',')[0].trim() || 'Group event';
+}
 
 function participantLine(p: Participant): string {
   const legs = p.join_outbound && p.join_return ? 'Riding both ways'
@@ -26,59 +46,62 @@ function participantLine(p: Participant): string {
   return `${legs}${drive}`;
 }
 
+function isoDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+const DOT = { skip: '#dc2626', yes: '#16a34a', no: '#9ca3af', unsure: '#d97706' } as const;
+
 export function GroupEventDetail({
   event,
   meId,
   onEditMine,
   onLeave,
+  onDelete = null,
+  onEventChanged = null,
   onClose,
 }: {
   event: GroupEvent;
   meId: string;
   onEditMine: () => void;
   onLeave: () => Promise<void>;
+  // Present only for the event's creator — deleting removes it for everyone.
+  onDelete?: (() => Promise<void>) | null;
+  // Volunteer/skip/availability answers return a fresh event — let the
+  // parent's list stay in sync.
+  onEventChanged?: ((ge: GroupEvent) => void) | null;
   onClose: () => void;
 }) {
   const mine = event.participants.find((p) => p.owner === meId);
+  const isCreator = event.owner === meId;
   const [outboundLeg, setOutboundLeg] = useState<ProposedLeg | null>(null);
   const [returnLeg, setReturnLeg] = useState<ProposedLeg | null>(null);
-  const [proposing, setProposing] = useState(false);
   const [respondingId, setRespondingId] = useState<string | null>(null);
+  const [volunteerBusy, setVolunteerBusy] = useState(false);
 
-  // Load whatever's already been proposed (if anything) when the sheet
-  // opens — this is a plain view, it never triggers a fresh solve on its own.
+  async function refreshAssignments() {
+    try {
+      const r = await getGroupEventAssignments(meId, event.id);
+      setOutboundLeg(r.outbound);
+      setReturnLeg(r.return_leg);
+    } catch { /* nothing assigned yet, or offline — leave the section empty */ }
+  }
+
+  // The server keeps the assignment current on its own — this is a plain
+  // view, refreshed when the sheet opens and after any action below.
   useEffect(() => {
     let alive = true;
     getGroupEventAssignments(meId, event.id)
       .then((r) => { if (alive) { setOutboundLeg(r.outbound); setReturnLeg(r.return_leg); } })
-      .catch(() => { /* nothing proposed yet, or offline — leave the section empty */ });
+      .catch(() => { /* see above */ });
     return () => { alive = false; };
   }, [event.id, meId]);
 
-  async function propose() {
-    setProposing(true);
-    try {
-      const r = await proposeGroupEvent(meId, event.id);
-      setOutboundLeg(r.outbound);
-      setReturnLeg(r.return_leg);
-    } catch (e) {
-      Alert.alert("Couldn't propose", e instanceof Error ? e.message : String(e));
-    } finally {
-      setProposing(false);
-    }
-  }
-
-  // Re-fetch BOTH legs after any response rather than trying to patch local
-  // state in place — a declined driver role re-proposes server-side, and the
-  // response body doesn't say which leg it belongs to, so a full re-fetch is
-  // both simpler and unambiguous.
   async function respond(assignmentId: string, decision: 'accept' | 'decline') {
     setRespondingId(assignmentId);
     try {
       await respondAssignment(meId, assignmentId, decision);
-      const r = await getGroupEventAssignments(meId, event.id);
-      setOutboundLeg(r.outbound);
-      setReturnLeg(r.return_leg);
+      await refreshAssignments();
     } catch (e) {
       Alert.alert("Couldn't respond", e instanceof Error ? e.message : String(e));
     } finally {
@@ -86,103 +109,70 @@ export function GroupEventDetail({
     }
   }
 
-  // "Not this Tuesday" without leaving the recurring series. Tracked locally
-  // per session (there's no "list my skips" endpoint yet — un-skip works by
-  // entering the same date again, same as skip does) rather than persisted
-  // UI state; the actual skip/unskip itself is fully server-side and durable.
-  const [skipDate, setSkipDate] = useState('');
-  const [skippedDates, setSkippedDates] = useState<string[]>([]);
-  const [skipBusy, setSkipBusy] = useState(false);
-  const [skipError, setSkipError] = useState<string | null>(null);
-
-  function parseSkipDate(): string | null {
-    const m = skipDate.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    if (!m) return null;
-    const [, mo, day, yr] = m;
-    return `${yr}-${mo.padStart(2, '0')}-${day.padStart(2, '0')}`;
-  }
-
-  async function doSkip() {
-    const iso = parseSkipDate();
-    if (!iso) { setSkipError('Enter a date like 7/15/2026'); return; }
-    setSkipBusy(true);
-    setSkipError(null);
+  async function volunteer(leg: 'outbound' | 'return', volunteering: boolean) {
+    setVolunteerBusy(true);
     try {
-      await skipOccurrence(meId, event.id, iso, 'both');
-      setSkippedDates((cur) => (cur.includes(iso) ? cur : [...cur, iso]));
+      const ge = await volunteerToDrive(meId, event.id, leg, volunteering);
+      onEventChanged?.(ge);
+      await refreshAssignments();
     } catch (e) {
-      setSkipError(e instanceof Error ? e.message : String(e));
+      Alert.alert("Couldn't update", e instanceof Error ? e.message : String(e));
     } finally {
-      setSkipBusy(false);
+      setVolunteerBusy(false);
     }
   }
 
-  async function doUnskip(iso: string) {
-    setSkipBusy(true);
-    try {
-      await unskipOccurrence(meId, event.id, iso, 'both');
-      setSkippedDates((cur) => cur.filter((d) => d !== iso));
-    } catch (e) {
-      setSkipError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSkipBusy(false);
+  // --- the occurrence calendar: tap a date, then choose what changes -------
+  const [dayAction, setDayAction] = useState<{ iso: string; label: string } | null>(null);
+  const [dayLeg, setDayLeg] = useState<'outbound' | 'return' | 'both'>('both');
+  const [dayBusy, setDayBusy] = useState(false);
+
+  const mySkips = event.exceptions.filter((x) => x.owner === meId);
+  const myAvail = event.availability.filter((a) => a.owner === meId);
+
+  function occursOn(date: Date): boolean {
+    if (event.days.length === 0) {
+      const iso = event.out_arrive_by;
+      return isoDate(date) === iso.slice(0, 10);
     }
+    return event.days.includes(date.getDay());
   }
 
-  // Per-date "can you drive?" — overrides the static can_drive for one
-  // occurrence ('unsure' = don't count on me; the app asks again the day
-  // before). Seeded from the server's answers, updated in place as I answer.
-  const [availDate, setAvailDate] = useState('');
-  const [myAvail, setMyAvail] = useState<AvailabilityEntry[]>(
-    event.availability.filter((a) => a.owner === meId),
-  );
-  const [availBusy, setAvailBusy] = useState(false);
-  const [availError, setAvailError] = useState<string | null>(null);
-
-  function parseAvailDate(): string | null {
-    const m = availDate.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
-    if (!m) return null;
-    const [, mo, day, yr] = m;
-    return `${yr}-${mo.padStart(2, '0')}-${day.padStart(2, '0')}`;
+  function dotsFor(date: Date): string[] {
+    const iso = isoDate(date);
+    const dots: string[] = [];
+    if (mySkips.some((x) => x.occ_date === iso)) dots.push(DOT.skip);
+    const a = myAvail.find((x) => x.occ_date === iso);
+    if (a) dots.push(DOT[a.state]);
+    return dots.slice(0, 2);
   }
 
-  async function answerAvailability(state: 'yes' | 'no' | 'unsure') {
-    const iso = parseAvailDate();
-    if (!iso) { setAvailError('Enter a date like 7/15/2026'); return; }
-    setAvailBusy(true);
-    setAvailError(null);
+  async function runDayAction(action: () => Promise<GroupEvent | unknown | void>) {
+    setDayBusy(true);
     try {
-      await setAvailability(meId, event.id, iso, state);
-      setMyAvail((cur) => [
-        ...cur.filter((a) => a.occ_date !== iso),
-        { owner: meId, occ_date: iso, state },
-      ].sort((x, y) => x.occ_date.localeCompare(y.occ_date)));
+      await action();
+      setDayAction(null);
     } catch (e) {
-      setAvailError(e instanceof Error ? e.message : String(e));
+      Alert.alert("Couldn't save", e instanceof Error ? e.message : String(e));
     } finally {
-      setAvailBusy(false);
-    }
-  }
-
-  async function undoAvailability(iso: string) {
-    setAvailBusy(true);
-    try {
-      await clearAvailability(meId, event.id, iso);
-      setMyAvail((cur) => cur.filter((a) => a.occ_date !== iso));
-    } catch (e) {
-      setAvailError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setAvailBusy(false);
+      setDayBusy(false);
     }
   }
 
   async function share() {
     try {
       await Share.share({
-        message: `Join "${event.title ?? event.destination.label ?? 'this ride'}" on Carpool! Open the app, go to Groups, and enter: ${event.invite_code}`,
+        message: `Join "${eventPlaceName(event)}" on Carpool! Open the app, tap the 🔑 key, and enter: ${event.invite_code}`,
       });
     } catch { /* dismissed */ }
   }
+  const [copied, setCopied] = useState(false);
+  async function copyCode() {
+    await Clipboard.setStringAsync(event.invite_code);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1500);
+  }
+
   function confirmLeave() {
     Alert.alert(
       'Leave this event?',
@@ -193,31 +183,46 @@ export function GroupEventDetail({
       ],
     );
   }
+  function confirmDelete() {
+    Alert.alert(
+      'Delete this event?',
+      'It disappears for every family — participation, assignments, everything.',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Delete', style: 'destructive', onPress: () => onDelete?.() },
+      ],
+    );
+  }
+
+  const daySkipped = dayAction ? mySkips.some((x) => x.occ_date === dayAction.iso) : false;
+  const dayAnswer = dayAction ? myAvail.find((a) => a.occ_date === dayAction.iso)?.state ?? null : null;
+
   return (
     <Modal visible animationType="slide" onRequestClose={onClose}>
       <View style={styles.screen}>
         <View style={styles.handleRow}>
-          <Text style={styles.title} numberOfLines={1}>{event.title || event.destination.label || 'Group event'}</Text>
+          <Text style={styles.title} numberOfLines={1}>{eventPlaceName(event)}</Text>
           <Pressable onPress={onClose} hitSlop={10}><Text style={styles.close}>Close</Text></Pressable>
         </View>
         <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
           <View style={styles.summaryCard}>
-            <Text style={styles.summaryLine}>🏁 {event.destination.label || 'Destination'}</Text>
+            <Text style={styles.summaryPlace} numberOfLines={1}>🏁 {eventPlaceName(event)}</Text>
             <Text style={styles.summaryLine}>
-              Arrive by {hhmm(event.out_arrive_by)}
-              {event.days.length > 0 ? ' · repeats' : ' · one-time'}
+              Everyone there by {hhmm(event.out_arrive_by)}
+              {event.two_way && event.ret_leave_at ? ` · heads home at ${hhmm(event.ret_leave_at)}` : ''}
             </Text>
-            {event.two_way && event.ret_leave_at && (
-              <Text style={styles.summaryLine}>
-                Heads home at {hhmm(event.ret_leave_at)}
-              </Text>
-            )}
+            <Text style={styles.summaryLine}>
+              {event.days.length > 0 ? 'Repeats weekly' : 'One-time'} · {
+                event.participants.filter((p) => p.status === 'joined').length
+              } famil{event.participants.filter((p) => p.status === 'joined').length === 1 ? 'y' : 'ies'}
+            </Text>
           </View>
 
           <View style={styles.mintedBox}>
             <Text style={styles.mintedLabel}>Invite code</Text>
-            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12, marginTop: 4 }}>
               <Text style={styles.mintedCode}>{event.invite_code}</Text>
+              <Pressable onPress={copyCode}><Text style={styles.linkText}>{copied ? 'Copied ✓' : 'Copy'}</Text></Pressable>
               <Pressable onPress={share}><Text style={styles.linkText}>Share</Text></Pressable>
             </View>
           </View>
@@ -226,88 +231,54 @@ export function GroupEventDetail({
             <View style={{ marginTop: 16 }}>
               <Text style={styles.sectionLabel}>Your participation</Text>
               <Text style={styles.mineLine}>{participantLine(mine)}</Text>
+              {mine.out_earliest_leave && (
+                <Text style={styles.mineSub}>Earliest you can leave: {hhmm(mine.out_earliest_leave)}</Text>
+              )}
+              {mine.ret_home_by && (
+                <Text style={styles.mineSub}>
+                  Home by {hhmm(mine.ret_home_by)}
+                  {mine.ret_destination ? ` · dropped at ${(mine.ret_destination.label ?? '').split(',')[0] || 'a different address'}` : ''}
+                </Text>
+              )}
               <View style={{ flexDirection: 'row', gap: 16, marginTop: 8 }}>
                 <Pressable onPress={onEditMine}><Text style={styles.linkText}>Edit</Text></Pressable>
-                <Pressable onPress={confirmLeave}><Text style={styles.leaveText}>Leave this event</Text></Pressable>
+                {!isCreator && (
+                  <Pressable onPress={confirmLeave}><Text style={styles.dangerText}>Leave this event</Text></Pressable>
+                )}
               </View>
             </View>
           )}
 
-          {mine && event.days.length > 0 && (
+          {mine && (
             <View style={{ marginTop: 16 }}>
-              <Text style={styles.sectionLabel}>Skip a single date</Text>
-              <Text style={styles.mineLine}>
-                Change of plans just this once? Drop out of one occurrence without leaving the series.
+              <Text style={styles.sectionLabel}>Your days</Text>
+              <Text style={styles.mineSub}>
+                Tap a highlighted day to skip it or say whether you can drive.
               </Text>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                <TextInput
-                  style={styles.dateInput}
-                  placeholder="M/D/YYYY"
-                  value={skipDate}
-                  onChangeText={setSkipDate}
-                />
-                <Pressable onPress={doSkip} disabled={skipBusy} style={[styles.skipBtn, skipBusy && { opacity: 0.6 }]}>
-                  <Text style={styles.skipBtnText}>{skipBusy ? '…' : 'Skip'}</Text>
-                </Pressable>
+              <MonthGrid
+                dotsForDate={dotsFor}
+                isDayEnabled={occursOn}
+                onPressDay={(date) => {
+                  setDayLeg('both');
+                  setDayAction({
+                    iso: isoDate(date),
+                    label: date.toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' }),
+                  });
+                }}
+              />
+              <View style={styles.legendRow}>
+                <Text style={styles.legendItem}>● <Text style={{ color: DOT.skip }}>skipped</Text></Text>
+                <Text style={styles.legendItem}>● <Text style={{ color: DOT.yes }}>can drive</Text></Text>
+                <Text style={styles.legendItem}>● <Text style={{ color: DOT.no }}>can't</Text></Text>
+                <Text style={styles.legendItem}>● <Text style={{ color: DOT.unsure }}>unsure</Text></Text>
               </View>
-              {skipError && <Text style={styles.error}>{skipError}</Text>}
-              {skippedDates.map((d) => (
-                <View key={d} style={styles.row}>
-                  <Text style={styles.name}>Skipped {d}</Text>
-                  <Pressable onPress={() => doUnskip(d)} disabled={skipBusy}>
-                    <Text style={styles.linkText}>Undo</Text>
-                  </Pressable>
-                </View>
-              ))}
-            </View>
-          )}
-
-          {mine && event.days.length > 0 && (
-            <View style={{ marginTop: 16 }}>
-              <Text style={styles.sectionLabel}>Can you drive on a specific date?</Text>
-              <Text style={styles.mineLine}>
-                Overrides your usual answer for one occurrence — the assignment for that day is redone.
-              </Text>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                <TextInput
-                  style={styles.dateInput}
-                  placeholder="M/D/YYYY"
-                  value={availDate}
-                  onChangeText={setAvailDate}
-                />
-              </View>
-              <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
-                {(['yes', 'no', 'unsure'] as const).map((s) => (
-                  <Pressable
-                    key={s}
-                    onPress={() => answerAvailability(s)}
-                    disabled={availBusy}
-                    style={[styles.availBtn, availBusy && { opacity: 0.6 }]}
-                  >
-                    <Text style={styles.availBtnText}>
-                      {s === 'yes' ? '✓ Can drive' : s === 'no' ? "✗ Can't drive" : '? Not sure'}
-                    </Text>
-                  </Pressable>
-                ))}
-              </View>
-              {availError && <Text style={styles.error}>{availError}</Text>}
-              {myAvail.map((a) => (
-                <View key={a.occ_date} style={styles.row}>
-                  <Text style={styles.name}>
-                    {a.occ_date}: {a.state === 'yes' ? 'can drive' : a.state === 'no' ? "can't drive" : 'not sure'}
-                  </Text>
-                  <Pressable onPress={() => undoAvailability(a.occ_date)} disabled={availBusy}>
-                    <Text style={styles.linkText}>Undo</Text>
-                  </Pressable>
-                </View>
-              ))}
             </View>
           )}
 
           <Text style={styles.sectionLabel}>
-            {event.participants.length} participant{event.participants.length === 1 ? '' : 's'}
+            {event.participants.filter((p) => p.status === 'joined').length} participant{event.participants.filter((p) => p.status === 'joined').length === 1 ? '' : 's'}
           </Text>
-          {event.participants.map((p) => (
+          {event.participants.filter((p) => p.status === 'joined').map((p) => (
             <View key={p.id} style={styles.row}>
               <Text style={styles.name} numberOfLines={1}>{p.owner === meId ? 'You' : p.username ?? 'Someone'}</Text>
               <Text style={styles.meta} numberOfLines={1}>{participantLine(p)}</Text>
@@ -318,13 +289,97 @@ export function GroupEventDetail({
             outbound={outboundLeg}
             returnLeg={returnLeg}
             meId={meId}
-            proposing={proposing}
             respondingId={respondingId}
-            onPropose={propose}
             onRespond={respond}
+            twoWay={event.two_way}
+            volunteeringOut={!!mine?.prefers_drive_out}
+            volunteeringRet={!!mine?.prefers_drive_ret}
+            volunteerBusy={volunteerBusy}
+            onVolunteer={mine ? volunteer : null}
           />
+
+          {isCreator && onDelete && (
+            <Pressable onPress={confirmDelete} style={styles.deleteBtn}>
+              <Text style={styles.deleteBtnText}>Delete this event</Text>
+            </Pressable>
+          )}
         </ScrollView>
       </View>
+
+      {dayAction && (
+        <Modal visible transparent animationType="fade" onRequestClose={() => setDayAction(null)}>
+          <Pressable style={styles.dayBackdrop} onPress={() => setDayAction(null)}>
+            <Pressable style={styles.dayCard} onPress={() => {}}>
+              <Text style={styles.dayTitle}>{dayAction.label}</Text>
+
+              {event.two_way && (
+                <View style={styles.legToggleRow}>
+                  {(['outbound', 'return', 'both'] as const).map((l) => (
+                    <Pressable
+                      key={l}
+                      onPress={() => setDayLeg(l)}
+                      style={[styles.legToggle, dayLeg === l && styles.legToggleOn]}
+                    >
+                      <Text style={[styles.legToggleText, dayLeg === l && styles.legToggleTextOn]}>
+                        {l === 'outbound' ? 'There' : l === 'return' ? 'Back' : 'Both'}
+                      </Text>
+                    </Pressable>
+                  ))}
+                </View>
+              )}
+
+              {daySkipped ? (
+                <Pressable
+                  disabled={dayBusy}
+                  style={styles.dayActionBtn}
+                  onPress={() => runDayAction(async () => {
+                    // Clear every leg variant this date might be skipped under.
+                    for (const x of mySkips.filter((s) => s.occ_date === dayAction.iso)) {
+                      await unskipOccurrence(meId, event.id, dayAction.iso, x.leg);
+                    }
+                  })}
+                >
+                  <Text style={styles.dayActionText}>↩ Un-skip this day</Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  disabled={dayBusy}
+                  style={styles.dayActionBtn}
+                  onPress={() => runDayAction(() => skipOccurrence(meId, event.id, dayAction.iso, event.two_way ? dayLeg : 'outbound'))}
+                >
+                  <Text style={styles.dayActionText}>🚫 Skip this day</Text>
+                </Pressable>
+              )}
+
+              <View style={styles.daySep} />
+              <Text style={styles.dayHint}>Can you drive that day?</Text>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
+                {(['yes', 'no', 'unsure'] as const).map((s) => (
+                  <Pressable
+                    key={s}
+                    disabled={dayBusy}
+                    style={[styles.dayChipBtn, dayAnswer === s && styles.dayChipBtnOn]}
+                    onPress={() => runDayAction(() => setAvailability(meId, event.id, dayAction.iso, s))}
+                  >
+                    <Text style={[styles.dayChipText, dayAnswer === s && styles.dayChipTextOn]}>
+                      {s === 'yes' ? '✓ Can drive' : s === 'no' ? "✗ Can't" : '? Not sure'}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+              {dayAnswer && (
+                <Pressable
+                  disabled={dayBusy}
+                  style={[styles.dayActionBtn, { marginTop: 10 }]}
+                  onPress={() => runDayAction(() => clearAvailability(meId, event.id, dayAction.iso))}
+                >
+                  <Text style={styles.dayActionText}>Clear drive answer</Text>
+                </Pressable>
+              )}
+            </Pressable>
+          </Pressable>
+        </Modal>
+      )}
     </Modal>
   );
 }
@@ -334,34 +389,57 @@ const styles = StyleSheet.create({
   handleRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 },
   title: { fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', flex: 1, marginRight: 12 },
   close: { fontSize: 15, color: '#3B6FF0', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  summaryCard: { backgroundColor: '#f8fafc', borderRadius: 10, padding: 12 },
-  summaryLine: { fontSize: 14, color: '#334155', marginTop: 2 },
-  mintedBox: { marginTop: 12, backgroundColor: '#eef2ff', borderRadius: 10, padding: 12 },
+  summaryCard: { backgroundColor: '#f8fafc', borderRadius: 16, padding: 14, borderWidth: 1, borderColor: '#e2e8f0' },
+  summaryPlace: { fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  summaryLine: { fontSize: 14, color: '#334155', marginTop: 4 },
+  mintedBox: { marginTop: 12, backgroundColor: '#eef2ff', borderRadius: 16, padding: 14 },
   mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
   linkText: { fontSize: 14, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  leaveText: { fontSize: 14, color: '#dc2626', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  dateInput: {
-    flex: 1, borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
-    paddingHorizontal: 12, paddingVertical: 8, fontSize: 14,
-  },
-  skipBtn: { backgroundColor: '#0f172a', borderRadius: 10, paddingHorizontal: 16, justifyContent: 'center' },
-  skipBtnText: { color: '#fff', fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  availBtn: {
-    flex: 1, borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10,
-    paddingVertical: 8, alignItems: 'center', backgroundColor: '#f8fafc',
-  },
-  availBtnText: { fontSize: 13, color: '#0f172a', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  error: { color: '#dc2626', fontSize: 13, marginTop: 6 },
+  dangerText: { fontSize: 14, color: '#dc2626', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   sectionLabel: {
     fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
     textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 20, marginBottom: 6,
   },
-  mineLine: { fontSize: 14, color: '#0f172a' },
+  mineLine: { fontSize: 14, color: '#0f172a', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  mineSub: { fontSize: 13, color: '#64748b', marginTop: 3 },
+  legendRow: { flexDirection: 'row', gap: 14, marginTop: 6, flexWrap: 'wrap' },
+  legendItem: { fontSize: 12, color: '#94a3b8' },
   row: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 10,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9', gap: 10,
   },
   name: { fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a', flex: 1 },
   meta: { fontSize: 13, color: '#64748b' },
+  deleteBtn: {
+    marginTop: 24, borderWidth: 1.5, borderColor: '#fecaca', backgroundColor: '#fef2f2',
+    borderRadius: 12, paddingVertical: 12, alignItems: 'center',
+  },
+  deleteBtnText: { color: '#b91c1c', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+
+  dayBackdrop: { flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center' },
+  dayCard: { width: '88%', backgroundColor: '#fff', borderRadius: 18, padding: 18 },
+  dayTitle: { fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 12 },
+  legToggleRow: { flexDirection: 'row', gap: 8, marginBottom: 12 },
+  legToggle: {
+    flex: 1, borderWidth: 1.5, borderColor: '#e2e8f0', borderRadius: 10,
+    paddingVertical: 8, alignItems: 'center',
+  },
+  legToggleOn: { borderColor: '#3B6FF0', backgroundColor: '#eff6ff' },
+  legToggleText: { fontSize: 13, color: '#64748b', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  legToggleTextOn: { color: '#1d4ed8' },
+  dayActionBtn: {
+    borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 12, paddingVertical: 11,
+    alignItems: 'center', backgroundColor: '#f8fafc',
+  },
+  dayActionText: { fontSize: 14, color: '#0f172a', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  daySep: { height: 1, backgroundColor: '#f1f5f9', marginVertical: 14 },
+  dayHint: { fontSize: 13, color: '#64748b', marginBottom: 8 },
+  dayChipBtn: {
+    flex: 1, borderWidth: 1.5, borderColor: '#e2e8f0', borderRadius: 10,
+    paddingVertical: 9, alignItems: 'center', backgroundColor: '#fff',
+  },
+  dayChipBtnOn: { borderColor: '#3B6FF0', backgroundColor: '#eff6ff' },
+  dayChipText: { fontSize: 12, color: '#334155', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  dayChipTextOn: { color: '#1d4ed8' },
 });
