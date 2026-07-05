@@ -138,6 +138,6 @@ const styles = StyleSheet.create({
   dayNumOutside: { color: '#cbd5e1' },
   dayNumSelected: { color: '#fff', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
   dayNumToday: { color: '#3B6FF0', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
-  dotsRow: { flexDirection: 'row', gap: 3, height: 5 },
-  dot: { width: 5, height: 5, borderRadius: 2.5 },
+  dotsRow: { flexDirection: 'row', gap: 3, height: 7 },
+  dot: { width: 7, height: 7, borderRadius: 3.5 },
 });

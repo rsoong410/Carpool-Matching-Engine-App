@@ -66,14 +66,14 @@ function useSuggestions(query: string): GeocodeResult[] {
   return results;
 }
 
-function AddressField({
+export function AddressField({
   label, query, onQuery, picked, onPick, recents = [], invalid = false,
 }: {
   label: string;
   query: string;
   onQuery: (s: string) => void;
   picked: Location | null;
-  onPick: (loc: Location) => void;
+  onPick: (loc: Location | null) => void;
   // Previously used places, shown above the live geocode results (and on
   // their own before the user has typed anything) — one tap re-picks them.
   recents?: Location[];
@@ -88,7 +88,10 @@ function AddressField({
     <View style={{ marginTop: 10 }}>
       <Text style={styles.label}>{label}</Text>
       {picked ? (
-        <Pressable style={styles.pickedBox} onPress={() => onPick({ ...picked, label: '' })}>
+        <Pressable
+          style={styles.pickedBox}
+          onPress={() => { onQuery(picked.label ?? ''); onPick(null); }}
+        >
           <Text style={styles.pickedText} numberOfLines={1}>📍 {picked.label || 'Pinned location'}</Text>
           <Text style={styles.pickedChange}>Change</Text>
         </Pressable>
@@ -145,6 +148,13 @@ export interface GroupEventDraft {
   retDest: Location | null;
 }
 
+/** The short, human name of a place — the first comma-separated component
+ * of a geocoded address ("McLean High School", not the whole five-level
+ * jurisdiction string) — used anywhere a Location needs a one-line label. */
+function shortLabel(loc: Location | null): string {
+  return (loc?.label ?? '').split(',')[0].trim() || '—';
+}
+
 export function todayPlus1(): string {
   const d = new Date();
   d.setDate(d.getDate() + 1);
@@ -159,7 +169,6 @@ export function todayPlus1(): string {
  * the event's own times and only need a second look if that default is
  * wrong (`earliestLeaveTouched`/`homeByTouched` in the parent). */
 export function ParticipantFields({
-  homeQuery, onHomeQuery, home, onHome,
   earliestLeave, setEarliestLeave,
   homeBy, setHomeBy,
   canDriveOut, setCanDriveOut, canDriveRet, setCanDriveRet,
@@ -169,7 +178,6 @@ export function ParticipantFields({
   showReturn,
   invalidField = null,
 }: {
-  homeQuery: string; onHomeQuery: (s: string) => void; home: Location | null; onHome: (l: Location | null) => void;
   earliestLeave: TimeInput; setEarliestLeave: (t: TimeInput) => void;
   homeBy: TimeInput; setHomeBy: (t: TimeInput) => void;
   canDriveOut: boolean; setCanDriveOut: (b: boolean) => void;
@@ -353,12 +361,17 @@ export function GroupEventForm({
   // Field-level validation: which field blocked the last submit (red border)
   // and where each field sits, so the screen can jump straight to it.
   const [errorField, setErrorField] = useState<string | null>(null);
+  // Mirrors errorField but readable synchronously within the same function
+  // call that set it (state updates aren't visible until the next render),
+  // so advanceToShare can tell whether to bounce back to the event page.
+  const lastInvalidField = useRef<string | null>(null);
   const fieldY = useRef<Record<string, number>>({});
   const scrollRef = useRef<ScrollView>(null);
   const onFieldLayout = (key: string) => (e: { nativeEvent: { layout: { y: number } } }) => {
     fieldY.current[key] = e.nativeEvent.layout.y;
   };
   function flagField(key: string, message: string) {
+    lastInvalidField.current = key;
     setErrorField(key);
     setError(message);
     const y = fieldY.current[key];
@@ -409,9 +422,11 @@ export function GroupEventForm({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Create mode is a 3-page flow: describe -> share -> review. Join mode
-  // stays a single page (there's nothing to share when you're the joiner).
-  const [page, setPage] = useState<'form' | 'share' | 'review'>('form');
+  // Create mode is a 4-page flow: event -> participation -> share -> review.
+  // Join/invite/broadcast modes stay a single page ('form') — there's
+  // nothing to share when you're the joiner, and no separate event/
+  // participation split since the event already exists.
+  const [page, setPage] = useState<'form' | 'participation' | 'share' | 'review'>('form');
   const [inviteeOwners, setInviteeOwners] = useState<string[]>([]);
   const [shareGroupId, setShareGroupId] = useState<string | null>(groupId);
   // Which group card is expanded to show its members (peek before posting).
@@ -441,53 +456,77 @@ export function GroupEventForm({
     };
     if (p.join_outbound) {
       const leave = timeInputToIso(dateStr, earliestLeave);
-      if (!leave) { flagField('participation', 'Enter the earliest time you can leave'); return null; }
+      if (!leave) { flagField('earliestLeave', 'Enter the earliest time you can leave'); return null; }
       p.out_earliest_leave = leave;
     }
     if (p.join_return) {
       const by = timeInputToIso(dateStr, homeBy);
-      if (!by) { flagField('participation', 'Enter the time you need to be home by'); return null; }
+      if (!by) { flagField('homeBy', 'Enter the time you need to be home by'); return null; }
       p.ret_home_by = by;
       if (!retSame) {
-        if (!retDest) { flagField('participation', 'Pick your drop-off address for the way back'); return null; }
+        if (!retDest) { flagField('retDest', 'Pick your drop-off address for the way back'); return null; }
         p.ret_destination = retDest;
       }
     }
     return p;
   }
 
-  /** Everything the create call needs, validated — or null (with the error
-   * already set) if a field isn't usable yet. Shared by the form->share
-   * advance (validate early, before the user leaves the page with the
-   * fields on it) and the final submit. */
-  function buildCreateBody(): CreateGroupEventInput | null {
+  /** The event-level (not per-family) fields: home, destination, date,
+   * repeats, arrive-by, and — when two-way — the departure time. Validated
+   * on its own so the "event" page can advance to "participation" without
+   * re-checking per-family fields that live on the next page. */
+  function buildEventFields(): { dest: Location; arrive: string; leaveAt: string | null } | null {
     setError(null);
     setErrorField(null);
+    if (!home) { flagField('home', 'Set your home address'); return null; }
     if (!dest) { flagField('dest', 'Search and choose a destination'); return null; }
     const arrive = timeInputToIso(dateStr, arriveBy);
-    if (!arrive) { flagField('arriveBy', 'Enter the arrive-by time'); return null; }
+    if (!arrive) { flagField('arriveBy', 'Enter the arrival time'); return null; }
+    if (!twoWay) return { dest, arrive, leaveAt: null };
+    const leaveAt = timeInputToIso(dateStr, leaveThereAt);
+    if (!leaveAt) { flagField('leaveAt', 'Enter the departure time'); return null; }
+    return { dest, arrive, leaveAt };
+  }
+
+  function advanceToParticipation() {
+    if (buildEventFields() === null) return;
+    setPage('participation');
+  }
+
+  /** Everything the create call needs, validated — or null (with the error
+   * already set) if a field isn't usable yet. Shared by the participation->
+   * share advance (validate early, before the user leaves the page with the
+   * fields on it) and the final submit. */
+  function buildCreateBody(): CreateGroupEventInput | null {
+    const ev = buildEventFields();
+    if (!ev) return null;
     const participant = buildParticipant();
     if (!participant) return null;
     const body: CreateGroupEventInput = {
-      owner, group_id: shareGroupId, title: title.trim() || null, destination: dest, days,
-      two_way: twoWay, out_arrive_by: arrive, participant,
+      owner, group_id: shareGroupId, title: title.trim() || null, destination: ev.dest, days,
+      two_way: twoWay, out_arrive_by: ev.arrive, participant,
     };
-    if (twoWay) {
-      const leaveAt = timeInputToIso(dateStr, leaveThereAt);
-      if (!leaveAt) { flagField('leaveAt', 'Enter the time the event lets out'); return null; }
-      body.ret_leave_at = leaveAt;
-    }
+    if (ev.leaveAt) body.ret_leave_at = ev.leaveAt;
     return body;
   }
 
+  const EVENT_FIELDS = new Set(['home', 'dest', 'arriveBy', 'leaveAt']);
   function advanceToShare() {
-    if (buildCreateBody() === null) return;
+    if (buildCreateBody() === null) {
+      // A stale event-level field (rare — e.g. cleared after going back)
+      // needs the event page, not this one, to fix it.
+      if (lastInvalidField.current && EVENT_FIELDS.has(lastInvalidField.current)) setPage('form');
+      return;
+    }
     setPage('share');
   }
 
   async function submitCreate() {
     const body = buildCreateBody();
-    if (body === null) { setPage('form'); return; }
+    if (body === null) {
+      setPage(lastInvalidField.current && EVENT_FIELDS.has(lastInvalidField.current) ? 'form' : 'participation');
+      return;
+    }
     setSubmitting(true);
     try {
       const ge = await createGroupEvent(body);
@@ -499,10 +538,11 @@ export function GroupEventForm({
       }
       onDone(ge);
     } catch (e) {
-      // A server rejection must be SEEN: back to the form page, banner on
-      // top, scrolled into view — not a small line below the fold.
+      // A server rejection must be SEEN: back to the participation page
+      // (local checks already passed, so a 422 here is almost always about
+      // the per-family fields), banner on top, scrolled into view.
       setError(e instanceof Error ? e.message : String(e));
-      setPage('form');
+      setPage('participation');
       scrollRef.current?.scrollTo({ y: 0, animated: true });
     } finally {
       setSubmitting(false);
@@ -552,13 +592,14 @@ export function GroupEventForm({
             {mode === 'join' ? 'Join with a code'
               : mode === 'invite' || mode === 'broadcast' ? 'Join this event'
               : page === 'form' ? 'New event'
+              : page === 'participation' ? 'Your participation'
               : page === 'share' ? 'Share it'
               : 'Review'}
           </Text>
           <Pressable onPress={requestClose} hitSlop={10}><Text style={styles.close}>Cancel</Text></Pressable>
         </View>
         <ScrollView ref={scrollRef} contentContainerStyle={{ paddingBottom: 32 }}>
-          {error && page === 'form' && (
+          {error && (page === 'form' || page === 'participation') && (
             <View style={styles.errorBanner}>
               <Text style={styles.errorBannerText}>{error}</Text>
             </View>
@@ -650,32 +691,43 @@ export function GroupEventForm({
           {mode === 'create' && page === 'review' && (
             <>
               <View style={styles.reviewCard}>
-                <Text style={styles.reviewTitle}>{title.trim() || dest?.label || 'New event'}</Text>
-                <Text style={styles.reviewLine}>🏁 {dest?.label ?? '—'}</Text>
+                <Text style={styles.reviewTitle}>{title.trim() || shortLabel(dest)}</Text>
                 <Text style={styles.reviewLine}>
-                  📅 {dateStr}{days.length > 0 ? ` · repeats ${days.map((d) => DAY_NAMES[d]).join(', ')}` : ' · one-time'}
+                  <Text style={styles.reviewLineLabel}>🏠 Home  </Text>{shortLabel(home)}
                 </Text>
                 <Text style={styles.reviewLine}>
-                  Arrive by {arriveBy.text ? `${arriveBy.text} ${arriveBy.ap}` : '—'}
+                  <Text style={styles.reviewLineLabel}>🏁 Going to  </Text>{shortLabel(dest)}
+                </Text>
+                <Text style={styles.reviewLine}>
+                  <Text style={styles.reviewLineLabel}>📅 When  </Text>
+                  {dateStr}{days.length > 0 ? ` · repeats ${days.map((d) => DAY_NAMES[d]).join(', ')}` : ' · one-time'}
+                </Text>
+                <Text style={styles.reviewLine}>
+                  <Text style={styles.reviewLineLabel}>Arrival  </Text>
+                  {arriveBy.text ? `${arriveBy.text} ${arriveBy.ap}` : '—'}
                 </Text>
                 {twoWay && (
                   <Text style={styles.reviewLine}>
-                    Heads home at {leaveThereAt.text ? `${leaveThereAt.text} ${leaveThereAt.ap}` : '—'}
+                    <Text style={styles.reviewLineLabel}>Departure  </Text>
+                    {leaveThereAt.text ? `${leaveThereAt.text} ${leaveThereAt.ap}` : '—'}
                   </Text>
                 )}
                 <Text style={styles.reviewLine}>
-                  🏠 {home?.label || '—'}
+                  <Text style={styles.reviewLineLabel}>Your family  </Text>
                   {canDriveOut || canDriveRet
-                    ? ` · can drive ${canDriveOut && canDriveRet ? 'both ways' : canDriveOut ? 'there' : 'back'} (${seats} seats)`
-                    : " · can't drive"}
+                    ? `can drive ${canDriveOut && canDriveRet ? 'both ways' : canDriveOut ? 'there' : 'back'} (${seats} seats)`
+                    : "can't drive"}
                 </Text>
                 {twoWay && joinReturn && !retSame && retDest && (
-                  <Text style={styles.reviewLine}>↩ Dropped at {retDest.label || 'a different address'}</Text>
+                  <Text style={styles.reviewLine}>
+                    <Text style={styles.reviewLineLabel}>↩ Dropped at  </Text>{shortLabel(retDest)}
+                  </Text>
                 )}
                 <Text style={styles.reviewLine}>
+                  <Text style={styles.reviewLineLabel}>👪 Sharing  </Text>
                   {shareGroupId
-                    ? `👪 Posted to ${groups.find((g) => g.id === shareGroupId)?.name ?? 'a group'}`
-                    : '👪 Not posted to a group'}
+                    ? `Posted to ${groups.find((g) => g.id === shareGroupId)?.name ?? 'a group'}`
+                    : 'Not posted to a group'}
                   {inviteeOwners.length > 0 ? ` · ✉ ${inviteeOwners.length} friend${inviteeOwners.length === 1 ? '' : 's'} invited` : ''}
                 </Text>
               </View>
@@ -696,37 +748,7 @@ export function GroupEventForm({
               </View>
             </>
           )}
-          {(mode !== 'create' || page === 'form') && (
-            <>
-          {(mode === 'invite' || mode === 'broadcast') && inviteEvent && (
-            <View style={styles.reviewCard}>
-              <Text style={styles.reviewTitle}>
-                {inviteEvent.title || inviteEvent.destination.label || 'Group event'}
-              </Text>
-              <Text style={styles.reviewLine}>🏁 {inviteEvent.destination.label}</Text>
-              <Text style={styles.reviewLine}>
-                {inviteEvent.days.length > 0
-                  ? `Repeats ${inviteEvent.days.map((d) => DAY_NAMES[d]).join(', ')}`
-                  : `On ${dateStr}`}
-                {inviteEvent.two_way ? ' · two-way' : ''}
-              </Text>
-              <Text style={styles.reviewLine}>
-                {inviteEvent.participants.filter((p) => p.status === 'joined').length} famil
-                {inviteEvent.participants.filter((p) => p.status === 'joined').length === 1 ? 'y' : 'ies'} joined
-              </Text>
-            </View>
-          )}
-          {mode === 'join' && (
-            <View style={{ marginTop: 4 }}>
-              <Text style={styles.label}>Invite code</Text>
-              <TextInput
-                style={[styles.input, { textTransform: 'uppercase' }]}
-                placeholder="e.g. AB23CD" value={code} onChangeText={setCode}
-                autoCapitalize="characters" autoCorrect={false} maxLength={6}
-              />
-            </View>
-          )}
-          {mode === 'create' && (
+          {mode === 'create' && page === 'form' && (
             <>
               <Text style={styles.label}>Title (optional)</Text>
               <TextInput style={styles.input} placeholder="e.g. Soccer practice carpool" value={title} onChangeText={setTitle} />
@@ -755,7 +777,7 @@ export function GroupEventForm({
               </View>
               <View style={{ marginTop: 12 }} onLayout={onFieldLayout('arriveBy')}>
                 <TimeField
-                  label="Everyone should arrive by" value={arriveBy} onChange={setArriveBy}
+                  label="Arrival (latest)" value={arriveBy} onChange={setArriveBy}
                   invalid={errorField === 'arriveBy'}
                 />
               </View>
@@ -770,48 +792,116 @@ export function GroupEventForm({
               {twoWay && (
                 <View style={{ marginTop: 8 }} onLayout={onFieldLayout('leaveAt')}>
                   <TimeField
-                    label="The ride home leaves at" value={leaveThereAt} onChange={setLeaveThereAt}
+                    label="Departure (earliest)" value={leaveThereAt} onChange={setLeaveThereAt}
                     invalid={errorField === 'leaveAt'}
                   />
                 </View>
               )}
+              <Pressable
+                onPress={advanceToParticipation}
+                style={styles.submitBtn}
+              >
+                <Text style={styles.submitBtnText}>Continue ›</Text>
+              </Pressable>
             </>
           )}
-          <Text style={styles.sectionLabel}>Your participation</Text>
-          {mode !== 'create' && (
-            <View style={{ marginTop: 8 }} onLayout={onFieldLayout('home')}>
-              <AddressField
-                label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
-                picked={home} onPick={setHome} invalid={errorField === 'home'}
-              />
-            </View>
+          {mode === 'create' && page === 'participation' && (
+            <>
+              <Text style={styles.shareIntro}>
+                I will be… tell us about your own family for this event — nobody
+                else's answers show up here.
+              </Text>
+              <View style={{ marginTop: 4 }} onLayout={onFieldLayout('participation')}>
+                <ParticipantFields
+                  earliestLeave={earliestLeave} setEarliestLeave={onEarliestLeaveChange}
+                  homeBy={homeBy} setHomeBy={onHomeByChange}
+                  canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
+                  canDriveRet={canDriveRet} setCanDriveRet={setCanDriveRet}
+                  seats={seats} setSeats={setSeats}
+                  joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
+                  joinReturn={joinReturn} setJoinReturn={setJoinReturn}
+                  retSame={retSame} setRetSame={setRetSame}
+                  retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
+                  retDest={retDest} onRetDest={setRetDest}
+                  showReturn={twoWay}
+                  invalidField={errorField}
+                />
+              </View>
+              <View style={{ flexDirection: 'row', gap: 10, marginTop: 20 }}>
+                <Pressable onPress={() => setPage('form')} style={[styles.backBtn, { flex: 1 }]}>
+                  <Text style={styles.backBtnText}>‹ Back</Text>
+                </Pressable>
+                <Pressable onPress={advanceToShare} style={[styles.submitBtn, { flex: 2, marginTop: 0 }]}>
+                  <Text style={styles.submitBtnText}>Continue ›</Text>
+                </Pressable>
+              </View>
+            </>
           )}
-          <View style={{ marginTop: 12 }} onLayout={onFieldLayout('participation')}>
-            <ParticipantFields
-              homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
-              earliestLeave={earliestLeave} setEarliestLeave={onEarliestLeaveChange}
-              homeBy={homeBy} setHomeBy={onHomeByChange}
-              canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
-              canDriveRet={canDriveRet} setCanDriveRet={setCanDriveRet}
-              seats={seats} setSeats={setSeats}
-              joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
-              joinReturn={joinReturn} setJoinReturn={setJoinReturn}
-              retSame={retSame} setRetSame={setRetSame}
-              retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
-              retDest={retDest} onRetDest={setRetDest}
-              showReturn={mode === 'create' ? twoWay : mode === 'invite' || mode === 'broadcast' ? !!inviteEvent?.two_way : true}
-            />
-          </View>
-          {error && <Text style={styles.error}>{error}</Text>}
-          <Pressable
-            onPress={mode === 'create' ? advanceToShare : mode === 'invite' || mode === 'broadcast' ? submitInvite : submitJoin}
-            disabled={submitting}
-            style={[styles.submitBtn, submitting && { opacity: 0.6 }]}
-          >
-            {submitting ? <ActivityIndicator color="#fff" /> : (
-              <Text style={styles.submitBtnText}>{mode === 'create' ? 'Continue ›' : 'Join event'}</Text>
-            )}
-          </Pressable>
+          {mode !== 'create' && (
+            <>
+              {(mode === 'invite' || mode === 'broadcast') && inviteEvent && (
+                <View style={styles.reviewCard}>
+                  <Text style={styles.reviewTitle}>
+                    {inviteEvent.title || shortLabel(inviteEvent.destination)}
+                  </Text>
+                  <Text style={styles.reviewLine}>
+                    <Text style={styles.reviewLineLabel}>🏁 Going to  </Text>{shortLabel(inviteEvent.destination)}
+                  </Text>
+                  <Text style={styles.reviewLine}>
+                    {inviteEvent.days.length > 0
+                      ? `Repeats ${inviteEvent.days.map((d) => DAY_NAMES[d]).join(', ')}`
+                      : `On ${dateStr}`}
+                    {inviteEvent.two_way ? ' · two-way' : ''}
+                  </Text>
+                  <Text style={styles.reviewLine}>
+                    {inviteEvent.participants.filter((p) => p.status === 'joined').length} famil
+                    {inviteEvent.participants.filter((p) => p.status === 'joined').length === 1 ? 'y' : 'ies'} joined
+                  </Text>
+                </View>
+              )}
+              {mode === 'join' && (
+                <View style={{ marginTop: 4 }}>
+                  <Text style={styles.label}>Invite code</Text>
+                  <TextInput
+                    style={[styles.input, { textTransform: 'uppercase' }]}
+                    placeholder="e.g. AB23CD" value={code} onChangeText={setCode}
+                    autoCapitalize="characters" autoCorrect={false} maxLength={6}
+                  />
+                </View>
+              )}
+              <Text style={styles.sectionLabel}>Your participation</Text>
+              <View style={{ marginTop: 8 }} onLayout={onFieldLayout('home')}>
+                <AddressField
+                  label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
+                  picked={home} onPick={setHome} invalid={errorField === 'home'}
+                />
+              </View>
+              <View style={{ marginTop: 12 }} onLayout={onFieldLayout('participation')}>
+                <ParticipantFields
+                  earliestLeave={earliestLeave} setEarliestLeave={onEarliestLeaveChange}
+                  homeBy={homeBy} setHomeBy={onHomeByChange}
+                  canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
+                  canDriveRet={canDriveRet} setCanDriveRet={setCanDriveRet}
+                  seats={seats} setSeats={setSeats}
+                  joinOutbound={joinOutbound} setJoinOutbound={setJoinOutbound}
+                  joinReturn={joinReturn} setJoinReturn={setJoinReturn}
+                  retSame={retSame} setRetSame={setRetSame}
+                  retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
+                  retDest={retDest} onRetDest={setRetDest}
+                  showReturn={mode === 'invite' || mode === 'broadcast' ? !!inviteEvent?.two_way : true}
+                  invalidField={errorField}
+                />
+              </View>
+              {error && <Text style={styles.error}>{error}</Text>}
+              <Pressable
+                onPress={mode === 'invite' || mode === 'broadcast' ? submitInvite : submitJoin}
+                disabled={submitting}
+                style={[styles.submitBtn, submitting && { opacity: 0.6 }]}
+              >
+                {submitting ? <ActivityIndicator color="#fff" /> : (
+                  <Text style={styles.submitBtnText}>Join event</Text>
+                )}
+              </Pressable>
             </>
           )}
         </ScrollView>
@@ -862,10 +952,10 @@ const styles = StyleSheet.create({
   backBtnText: { color: '#334155', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   shareIntro: { fontSize: 14, color: '#475569', marginTop: 6, lineHeight: 20 },
   reviewCard: {
-    backgroundColor: '#eef2ff', borderRadius: 14, padding: 16,
+    backgroundColor: '#eef2ff', borderRadius: 14, padding: 18,
     borderWidth: 1, borderColor: '#c7d2fe', marginTop: 6,
   },
-  reviewTitle: { fontSize: 16, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#3730a3', marginBottom: 6 },
+  reviewTitle: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#3730a3', marginBottom: 4 },
   legCard: {
     backgroundColor: '#f8fafc', borderRadius: 12, padding: 12,
     borderWidth: 1, borderColor: '#e2e8f0',
@@ -896,5 +986,6 @@ const styles = StyleSheet.create({
   friendChipOn: { borderColor: '#3B6FF0', backgroundColor: '#eff6ff' },
   friendChipText: { fontSize: 14, color: '#334155', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
   friendChipTextOn: { color: '#1d4ed8', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  reviewLine: { fontSize: 14, color: '#4338ca', marginTop: 3, lineHeight: 20 },
+  reviewLine: { fontSize: 14, color: '#4338ca', marginTop: 8, lineHeight: 20 },
+  reviewLineLabel: { fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#312e81' },
 });

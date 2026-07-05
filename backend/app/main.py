@@ -21,6 +21,7 @@ friend invites), direct chat, and geocode/route utilities.
 from __future__ import annotations
 
 import json
+import logging
 import os
 from datetime import datetime, timedelta
 from uuid import uuid4
@@ -79,6 +80,7 @@ def _build_geometry_provider() -> RoutingProvider | None:
 _router: RoutingProvider = _build_router()
 _geometry: RoutingProvider | None = _build_geometry_provider()
 _geocoder = NominatimGeocoder()
+_log = logging.getLogger("carpool.routing")
 
 # Stand up the database on startup.
 db.init_db()
@@ -107,7 +109,8 @@ def _add_geometry(carpool: Carpool) -> None:
         ]
     try:
         carpool.route_geometry = _geometry.route_geometry(stops)
-    except OsrmError:
+    except OsrmError as e:
+        _log.warning("OSRM route_geometry failed, drawing a straight line instead: %s", e)
         carpool.route_geometry = None
 
 
@@ -126,7 +129,8 @@ def _solo_route(trip: Trip) -> SoloRoute:
     if _geometry is not None:
         try:
             geometry = _geometry.route_geometry([trip.origin, trip.destination])
-        except OsrmError:
+        except OsrmError as e:
+            _log.warning("OSRM route_geometry failed, drawing a straight line instead: %s", e)
             geometry = None
     try:
         duration = _router.duration_minutes(trip.origin, trip.destination)
@@ -1454,7 +1458,8 @@ def route_between(o_lat: float, o_lng: float, d_lat: float, d_lng: float) -> Sol
     if _geometry is not None:
         try:
             geometry = _geometry.route_geometry([origin, dest])
-        except OsrmError:
+        except OsrmError as e:
+            _log.warning("OSRM route_geometry failed, drawing a straight line instead: %s", e)
             geometry = None
     try:
         duration = _router.duration_minutes(origin, dest)

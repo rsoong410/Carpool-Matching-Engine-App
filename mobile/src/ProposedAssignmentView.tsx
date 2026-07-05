@@ -1,10 +1,10 @@
 /**
- * The "propose-then-confirm" review screen for a group event's solver
- * output — who drives, the pickup order, the route/ETA, and each person's
- * own accept/decline on their assigned seat. Nobody chose their role here;
- * this is purely what the algorithm (group_matcher.assign_roles) decided,
- * shown for confirmation, same shape as the app's existing request
- * accept/decline cards.
+ * The read-only view of a group event's current driver assignment — who
+ * drives, the pickup order, the route/ETA. Nobody chose their role here;
+ * this is purely what the algorithm (group_matcher.assign_roles) decided
+ * from everyone's own answers, so a seat is accepted automatically (see
+ * GroupEventDetail's auto-accept effect) — the only action offered is
+ * backing out of a seat that stops working.
  */
 
 import { useState } from 'react';
@@ -55,7 +55,7 @@ function CarCard({
       {riderMembers.map((m) => (
         <Text key={m.owner} style={styles.riderLine}>
           {m.owner === meId ? 'You' : m.username ?? 'Someone'}
-          {m.response === 'accepted' ? ' · ✓ accepted' : m.response === 'declined' ? ' · declined' : ' · pending'}
+          {m.response === 'declined' ? ' · backed out' : ''}
         </Text>
       ))}
       {car.carpool && (() => {
@@ -82,15 +82,10 @@ function CarCard({
           </>
         );
       })()}
-      {mine && mine.response === 'pending' && (
-        <View style={styles.respondRow}>
-          <Pressable onPress={() => onRespond('decline')} disabled={busy} style={[styles.btn, styles.declineBtn]}>
-            <Text style={styles.declineText}>Decline</Text>
-          </Pressable>
-          <Pressable onPress={() => onRespond('accept')} disabled={busy} style={[styles.btn, styles.acceptBtn]}>
-            <Text style={styles.acceptText}>{busy ? '…' : 'Accept'}</Text>
-          </Pressable>
-        </View>
+      {mine && mine.response !== 'declined' && (
+        <Pressable onPress={() => onRespond('decline')} disabled={busy} style={styles.declineLink}>
+          <Text style={styles.declineLinkText}>{busy ? '…' : "Can't do this ride"}</Text>
+        </Pressable>
       )}
     </View>
   );
@@ -168,6 +163,12 @@ export function ProposedAssignmentSection({
         plan updates itself as people join or answers change.
       </Text>
       {onVolunteer && (
+        <Text style={styles.sectionSub}>
+          Volunteering below sets your default for every date. To change just
+          one day, use the calendar further down instead.
+        </Text>
+      )}
+      {onVolunteer && (
         <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
           <Pressable
             onPress={() => onVolunteer('outbound', !volunteeringOut)}
@@ -216,11 +217,7 @@ const styles = StyleSheet.create({
   riderLine: { fontSize: 13, color: '#334155', marginTop: 2 },
   eta: { fontSize: 13, color: '#16a34a', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginTop: 6 },
   map: { marginTop: 6, borderRadius: 8, overflow: 'hidden' },
-  respondRow: { flexDirection: 'row', gap: 10, marginTop: 10 },
-  btn: { flex: 1, paddingVertical: 8, borderRadius: 8, alignItems: 'center' },
-  acceptBtn: { backgroundColor: '#16a34a' },
-  acceptText: { color: '#fff', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  declineBtn: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#cbd5e1' },
-  declineText: { color: '#334155', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  declineLink: { marginTop: 10, alignSelf: 'flex-start' },
+  declineLinkText: { fontSize: 13, color: '#b91c1c', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   unmatched: { fontSize: 13, color: '#b91c1c', marginTop: 8 },
 });

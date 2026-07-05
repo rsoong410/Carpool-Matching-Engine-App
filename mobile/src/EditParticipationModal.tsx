@@ -8,7 +8,7 @@ import { useState } from 'react';
 import { ActivityIndicator, Modal, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
 import { updateParticipation } from './api';
-import { ParticipantFields } from './GroupEventForm';
+import { AddressField, ParticipantFields } from './GroupEventForm';
 import { EMPTY_TIME, isoToTimeInput, timeInputToIso, TimeInput } from './TimeField';
 import { GroupEvent, Location, Participant, ParticipantIn } from './types';
 
@@ -96,8 +96,12 @@ export function EditParticipationModal({
           <Pressable onPress={onClose} hitSlop={10}><Text style={styles.close}>Cancel</Text></Pressable>
         </View>
         <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
-          <ParticipantFields
-            homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
+          <AddressField
+            label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
+            picked={home} onPick={setHome}
+          />
+          <View style={{ marginTop: 12 }}>
+            <ParticipantFields
             earliestLeave={earliestLeave} setEarliestLeave={setEarliestLeave}
             homeBy={homeBy} setHomeBy={setHomeBy}
             canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
@@ -109,7 +113,8 @@ export function EditParticipationModal({
             retDestQuery={retDestQuery} onRetDestQuery={setRetDestQuery}
             retDest={retDest} onRetDest={setRetDest}
             showReturn={event.two_way}
-          />
+            />
+          </View>
           {error && <Text style={styles.error}>{error}</Text>}
           <Pressable onPress={save} disabled={submitting} style={[styles.submitBtn, submitting && { opacity: 0.6 }]}>
             {submitting ? <ActivityIndicator color="#fff" /> : <Text style={styles.submitBtnText}>Save</Text>}

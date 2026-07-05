@@ -59,7 +59,7 @@ import {
 import { CalendarTab } from './src/CalendarTab';
 import { CarpoolMap } from './src/CarpoolMap';
 import { EditParticipationModal } from './src/EditParticipationModal';
-import { GroupEventDetail } from './src/GroupEventDetail';
+import { eventPlaceName, GroupEventDetail } from './src/GroupEventDetail';
 import { GroupEventDraft, GroupEventForm } from './src/GroupEventForm';
 import { displayCarpool } from './src/ProposedAssignmentView';
 import { ChatListModal } from './src/ChatListModal';
@@ -800,14 +800,14 @@ export default function App() {
             {drivePrompts.map(({ ge, iso }) => (
               <View key={ge.id} style={styles.drivePromptCard}>
                 <Text style={styles.drivePromptText} numberOfLines={2}>
-                  🚗 Can you drive to {ge.title || ge.destination.label || 'your event'} tomorrow?
+                  🚗 Can you drive to {eventPlaceName(ge)} tomorrow?
                 </Text>
                 <View style={{ flexDirection: 'row', gap: 8, marginTop: 8 }}>
+                  <Pressable onPress={() => answerDrivePrompt(ge, iso, 'no')} style={styles.drivePromptNo}>
+                    <Text style={styles.drivePromptNoText}>No</Text>
+                  </Pressable>
                   <Pressable onPress={() => answerDrivePrompt(ge, iso, 'yes')} style={styles.drivePromptYes}>
                     <Text style={styles.drivePromptYesText}>Yes, I can</Text>
-                  </Pressable>
-                  <Pressable onPress={() => answerDrivePrompt(ge, iso, 'no')} style={styles.drivePromptNo}>
-                    <Text style={styles.drivePromptNoText}>No, not tomorrow</Text>
                   </Pressable>
                 </View>
               </View>

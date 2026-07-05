@@ -88,11 +88,25 @@ export function GroupEventDetail({
   }
 
   // The server keeps the assignment current on its own — this is a plain
-  // view, refreshed when the sheet opens and after any action below.
+  // view, refreshed when the sheet opens and after any action below. A
+  // seat you're given is accepted automatically (there's no reason to make
+  // someone tap "Accept" on a plan the app already built from their own
+  // answers) — the only action offered is backing out of a seat that
+  // doesn't work, via `respond(..., 'decline')`.
   useEffect(() => {
     let alive = true;
     getGroupEventAssignments(meId, event.id)
-      .then((r) => { if (alive) { setOutboundLeg(r.outbound); setReturnLeg(r.return_leg); } })
+      .then((r) => {
+        if (!alive) return;
+        setOutboundLeg(r.outbound);
+        setReturnLeg(r.return_leg);
+        for (const leg of [r.outbound, r.return_leg]) {
+          for (const car of leg?.cars ?? []) {
+            const mine = car.members.find((m) => m.owner === meId);
+            if (mine && mine.response === 'pending') respondAssignment(meId, car.id, 'accept');
+          }
+        }
+      })
       .catch(() => { /* see above */ });
     return () => { alive = false; };
   }, [event.id, meId]);
@@ -253,7 +267,9 @@ export function GroupEventDetail({
             <View style={{ marginTop: 16 }}>
               <Text style={styles.sectionLabel}>Your days</Text>
               <Text style={styles.mineSub}>
-                Tap a highlighted day to skip it or say whether you can drive.
+                This is just for your own riding/driving answers on specific
+                dates — tap a highlighted day to say you're not going that day,
+                or whether you can drive it.
               </Text>
               <MonthGrid
                 dotsForDate={dotsFor}
@@ -267,10 +283,10 @@ export function GroupEventDetail({
                 }}
               />
               <View style={styles.legendRow}>
-                <Text style={styles.legendItem}>● <Text style={{ color: DOT.skip }}>skipped</Text></Text>
-                <Text style={styles.legendItem}>● <Text style={{ color: DOT.yes }}>can drive</Text></Text>
-                <Text style={styles.legendItem}>● <Text style={{ color: DOT.no }}>can't</Text></Text>
-                <Text style={styles.legendItem}>● <Text style={{ color: DOT.unsure }}>unsure</Text></Text>
+                <Text style={[styles.legendItem, { color: DOT.skip }]}>● skipped</Text>
+                <Text style={[styles.legendItem, { color: DOT.yes }]}>● can drive</Text>
+                <Text style={[styles.legendItem, { color: DOT.no }]}>● can't</Text>
+                <Text style={[styles.legendItem, { color: DOT.unsure }]}>● unsure</Text>
               </View>
             </View>
           )}
@@ -328,45 +344,52 @@ export function GroupEventDetail({
                 </View>
               )}
 
-              {daySkipped ? (
+              <Text style={styles.dayHint}>
+                Are you riding {dayLeg === 'return' ? 'back' : dayLeg === 'both' ? 'that day' : 'there'}?
+              </Text>
+              <View style={{ flexDirection: 'row', gap: 8 }}>
                 <Pressable
                   disabled={dayBusy}
-                  style={styles.dayActionBtn}
-                  onPress={() => runDayAction(async () => {
-                    // Clear every leg variant this date might be skipped under.
+                  style={[styles.dayChipBtn, !daySkipped && styles.dayChipBtnOn]}
+                  onPress={() => daySkipped && runDayAction(async () => {
                     for (const x of mySkips.filter((s) => s.occ_date === dayAction.iso)) {
                       await unskipOccurrence(meId, event.id, dayAction.iso, x.leg);
                     }
                   })}
                 >
-                  <Text style={styles.dayActionText}>↩ Un-skip this day</Text>
+                  <Text style={[styles.dayChipText, !daySkipped && styles.dayChipTextOn]}>✓ Yes</Text>
                 </Pressable>
-              ) : (
                 <Pressable
                   disabled={dayBusy}
-                  style={styles.dayActionBtn}
-                  onPress={() => runDayAction(() => skipOccurrence(meId, event.id, dayAction.iso, event.two_way ? dayLeg : 'outbound'))}
+                  style={[styles.dayChipBtn, daySkipped && styles.dayChipBtnOn]}
+                  onPress={() => !daySkipped && runDayAction(
+                    () => skipOccurrence(meId, event.id, dayAction.iso, event.two_way ? dayLeg : 'outbound'),
+                  )}
                 >
-                  <Text style={styles.dayActionText}>🚫 Skip this day</Text>
+                  <Text style={[styles.dayChipText, daySkipped && styles.dayChipTextOn]}>✗ No, skip this day</Text>
                 </Pressable>
-              )}
-
-              <View style={styles.daySep} />
-              <Text style={styles.dayHint}>Can you drive that day?</Text>
-              <View style={{ flexDirection: 'row', gap: 8 }}>
-                {(['yes', 'no', 'unsure'] as const).map((s) => (
-                  <Pressable
-                    key={s}
-                    disabled={dayBusy}
-                    style={[styles.dayChipBtn, dayAnswer === s && styles.dayChipBtnOn]}
-                    onPress={() => runDayAction(() => setAvailability(meId, event.id, dayAction.iso, s))}
-                  >
-                    <Text style={[styles.dayChipText, dayAnswer === s && styles.dayChipTextOn]}>
-                      {s === 'yes' ? '✓ Can drive' : s === 'no' ? "✗ Can't" : '? Not sure'}
-                    </Text>
-                  </Pressable>
-                ))}
               </View>
+
+              {!daySkipped && (
+                <>
+                  <View style={styles.daySep} />
+                  <Text style={styles.dayHint}>Can you drive that day?</Text>
+                  <View style={{ flexDirection: 'row', gap: 8 }}>
+                    {(['yes', 'no', 'unsure'] as const).map((s) => (
+                      <Pressable
+                        key={s}
+                        disabled={dayBusy}
+                        style={[styles.dayChipBtn, dayAnswer === s && styles.dayChipBtnOn]}
+                        onPress={() => runDayAction(() => setAvailability(meId, event.id, dayAction.iso, s))}
+                      >
+                        <Text style={[styles.dayChipText, dayAnswer === s && styles.dayChipTextOn]}>
+                          {s === 'yes' ? '✓ Can drive' : s === 'no' ? "✗ Can't" : '? Not sure'}
+                        </Text>
+                      </Pressable>
+                    ))}
+                  </View>
+                </>
+              )}
               {dayAnswer && (
                 <Pressable
                   disabled={dayBusy}
