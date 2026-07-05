@@ -70,6 +70,31 @@ export function isoToTimeInput(iso: string): TimeInput {
 
 export const EMPTY_TIME: TimeInput = { text: '', ap: 'AM' };
 
+/** Minutes-since-midnight for a TimeInput, or null while it's unusable —
+ * used to auto-suggest a per-family time a fixed offset from a shared spine
+ * time (e.g. "earliest leave" defaulting to 45 min before "arrive by") so
+ * most people never have to think about these fields. */
+export function timeInputToMinutes(t: TimeInput): number | null {
+  const parts = parseTimeParts(t.text);
+  if (!parts) return null;
+  const ap = parts.forcedAp ?? t.ap;
+  const hour = (parts.h % 12) + (ap === 'PM' ? 12 : 0);
+  return hour * 60 + parts.m;
+}
+
+export function isoToMinutes(iso: string): number {
+  return parseInt(iso.slice(11, 13), 10) * 60 + parseInt(iso.slice(14, 16), 10);
+}
+
+/** Inverse of timeInputToMinutes, clamped to a single day. */
+export function minutesToTimeInput(minutes: number): TimeInput {
+  const m = Math.max(0, Math.min(24 * 60 - 1, Math.round(minutes)));
+  const ap: Meridiem = m < 12 * 60 ? 'AM' : 'PM';
+  const h24 = Math.floor(m / 60);
+  const h = ((h24 + 11) % 12) + 1;
+  return { text: `${h}:${String(m % 60).padStart(2, '0')}`, ap };
+}
+
 export function TimeField({
   label,
   value,

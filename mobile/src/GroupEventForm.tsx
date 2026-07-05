@@ -16,12 +16,39 @@
 
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, StyleSheet, Switch, Text, TextInput, View } from 'react-native';
 
 import { createGroupEvent, CreateGroupEventInput, geocode, GeocodeResult, inviteFriendsToEvent, joinGroupEvent, redeemGroupEvent, respondEventInvite } from './api';
-import { avatarColor, DAY_NAMES } from './theme';
-import { EMPTY_TIME, TimeField, TimeInput, timeInputToIso } from './TimeField';
+import { avatarColor, DAY_NAMES, UI } from './theme';
+import { EMPTY_TIME, isoToMinutes, minutesToTimeInput, TimeField, TimeInput, timeInputToIso, timeInputToMinutes } from './TimeField';
 import { Friend, Group, GroupEvent, Location, ParticipantIn } from './types';
+
+/** A single tap-to-flip control — used everywhere this form used to show a
+ * ☐/☑ text checkbox. Reads as an on/off setting rather than a form you're
+ * "filling out," and matches the rest of the app's Life360-style switches. */
+function ToggleRow({
+  label, sub, value, onChange,
+}: {
+  label: string;
+  sub?: string;
+  value: boolean;
+  onChange: (b: boolean) => void;
+}) {
+  return (
+    <Pressable style={styles.toggleRow} onPress={() => onChange(!value)}>
+      <View style={{ flex: 1, marginRight: 10 }}>
+        <Text style={styles.toggleLabel}>{label}</Text>
+        {sub && <Text style={styles.toggleSub}>{sub}</Text>}
+      </View>
+      <Switch
+        value={value}
+        onValueChange={onChange}
+        trackColor={{ false: '#e2e8f0', true: UI.accent }}
+        thumbColor="#fff"
+      />
+    </Pressable>
+  );
+}
 
 /** Debounced address suggestions — re-query ~400ms after typing stops. Same
  * idea as AddTripForm's private useSuggestions, kept local here rather than
@@ -126,9 +153,11 @@ export function todayPlus1(): string {
 
 /** Shared "what I bring to this event" section — used when creating a new
  * event (the creator is just another participant), joining by code, or
- * accepting a friend's invite. Single times only; per-leg driving toggles
- * (one family may take everyone THERE but not back); an optional different
- * return drop-off ("same as departure" by default). */
+ * accepting a friend's invite. What actually matters to most families is
+ * whether they can drive and where they get dropped off; the per-family
+ * time fields exist for the solver but default to a sensible offset from
+ * the event's own times and only need a second look if that default is
+ * wrong (`earliestLeaveTouched`/`homeByTouched` in the parent). */
 export function ParticipantFields({
   homeQuery, onHomeQuery, home, onHome,
   earliestLeave, setEarliestLeave,
@@ -156,51 +185,43 @@ export function ParticipantFields({
   return (
     <>
       <View style={[{ marginTop: 4 }, joinOutbound ? styles.legCard : null]}>
-        <Pressable style={styles.checkRow} onPress={() => setJoinOutbound(!joinOutbound)}>
-          <Text style={styles.checkbox}>{joinOutbound ? '☑' : '☐'}</Text>
-          <Text style={styles.checkLabel}>Riding there</Text>
-        </Pressable>
+        <ToggleRow label="Riding there" value={joinOutbound} onChange={setJoinOutbound} />
         {joinOutbound && (
           <>
+            <ToggleRow
+              label="I can drive there"
+              sub="Volunteers everyone else on this leg"
+              value={canDriveOut}
+              onChange={setCanDriveOut}
+            />
             <View style={{ marginTop: 10 }}>
               <TimeField
-                label="Earliest I can leave"
+                label="Earliest I can leave home"
                 value={earliestLeave}
                 onChange={setEarliestLeave}
                 invalid={invalidField === 'earliestLeave'}
               />
+              <Text style={styles.timeHint}>We filled this in — only change it if it's wrong.</Text>
             </View>
-            <Pressable style={[styles.checkRow, { marginTop: 10 }]} onPress={() => setCanDriveOut(!canDriveOut)}>
-              <Text style={styles.checkbox}>{canDriveOut ? '☑' : '☐'}</Text>
-              <Text style={styles.checkLabel}>I can drive there</Text>
-            </Pressable>
           </>
         )}
       </View>
       {showReturn && (
         <View style={[{ marginTop: 10 }, joinReturn ? styles.legCard : undefined]}>
-          <Pressable style={styles.checkRow} onPress={() => setJoinReturn(!joinReturn)}>
-            <Text style={styles.checkbox}>{joinReturn ? '☑' : '☐'}</Text>
-            <Text style={styles.checkLabel}>Riding back</Text>
-          </Pressable>
+          <ToggleRow label="Riding back" value={joinReturn} onChange={setJoinReturn} />
           {joinReturn && (
             <>
-              <View style={{ marginTop: 10 }}>
-                <TimeField
-                  label="Be home by"
-                  value={homeBy}
-                  onChange={setHomeBy}
-                  invalid={invalidField === 'homeBy'}
-                />
-              </View>
-              <Pressable style={[styles.checkRow, { marginTop: 10 }]} onPress={() => setCanDriveRet(!canDriveRet)}>
-                <Text style={styles.checkbox}>{canDriveRet ? '☑' : '☐'}</Text>
-                <Text style={styles.checkLabel}>I can drive back</Text>
-              </Pressable>
-              <Pressable style={[styles.checkRow, { marginTop: 10 }]} onPress={() => setRetSame(!retSame)}>
-                <Text style={styles.checkbox}>{retSame ? '☑' : '☐'}</Text>
-                <Text style={styles.checkLabel}>Drop me off where I left from</Text>
-              </Pressable>
+              <ToggleRow
+                label="I can drive back"
+                sub="Volunteers everyone else on this leg"
+                value={canDriveRet}
+                onChange={setCanDriveRet}
+              />
+              <ToggleRow
+                label="Drop me off where I left from"
+                value={retSame}
+                onChange={setRetSame}
+              />
               {!retSame && (
                 <AddressField
                   label="Drop-off address coming back"
@@ -210,6 +231,15 @@ export function ParticipantFields({
                   onPick={onRetDest}
                 />
               )}
+              <View style={{ marginTop: 10 }}>
+                <TimeField
+                  label="I need to be home by"
+                  value={homeBy}
+                  onChange={setHomeBy}
+                  invalid={invalidField === 'homeBy'}
+                />
+                <Text style={styles.timeHint}>We filled this in — only change it if it's wrong.</Text>
+              </View>
             </>
           )}
         </View>
@@ -289,6 +319,36 @@ export function GroupEventForm({
   const [retSame, setRetSame] = useState(d0?.retSame ?? true);
   const [retDestQuery, setRetDestQuery] = useState('');
   const [retDest, setRetDest] = useState<Location | null>(d0?.retDest ?? null);
+
+  // Most families never need to touch "earliest I can leave" / "be home
+  // by" — they default to an offset from the event's own arrive-by/leaves-
+  // at time and only stop auto-updating once the person edits them by hand.
+  const [earliestLeaveTouched, setEarliestLeaveTouched] = useState(!!d0?.earliestLeave.text);
+  const [homeByTouched, setHomeByTouched] = useState(!!d0?.homeBy.text);
+  const arriveByMinutes = mode === 'create'
+    ? timeInputToMinutes(arriveBy)
+    : inviteEvent ? isoToMinutes(inviteEvent.out_arrive_by) : null;
+  const retLeaveMinutes = mode === 'create'
+    ? (twoWay ? timeInputToMinutes(leaveThereAt) : null)
+    : inviteEvent?.ret_leave_at ? isoToMinutes(inviteEvent.ret_leave_at) : null;
+  useEffect(() => {
+    if (!earliestLeaveTouched && arriveByMinutes != null) {
+      setEarliestLeave(minutesToTimeInput(arriveByMinutes - 45));
+    }
+  }, [arriveByMinutes, earliestLeaveTouched]);
+  useEffect(() => {
+    if (!homeByTouched && retLeaveMinutes != null) {
+      setHomeBy(minutesToTimeInput(retLeaveMinutes + 90));
+    }
+  }, [retLeaveMinutes, homeByTouched]);
+  function onEarliestLeaveChange(t: TimeInput) {
+    setEarliestLeaveTouched(true);
+    setEarliestLeave(t);
+  }
+  function onHomeByChange(t: TimeInput) {
+    setHomeByTouched(true);
+    setHomeBy(t);
+  }
 
   // Field-level validation: which field blocked the last submit (red border)
   // and where each field sits, so the screen can jump straight to it.
@@ -670,17 +730,17 @@ export function GroupEventForm({
             <>
               <Text style={styles.label}>Title (optional)</Text>
               <TextInput style={styles.input} placeholder="e.g. Soccer practice carpool" value={title} onChangeText={setTitle} />
+              <View onLayout={onFieldLayout('home')}>
+                <AddressField
+                  label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
+                  picked={home} onPick={setHome} invalid={errorField === 'home'}
+                />
+              </View>
               <View onLayout={onFieldLayout('dest')}>
                 <AddressField
                   label="🏁 Destination" query={destQuery} onQuery={setDestQuery}
                   picked={dest} onPick={setDest}
                   recents={destRecents} invalid={errorField === 'dest'}
-                />
-              </View>
-              <View onLayout={onFieldLayout('home')}>
-                <AddressField
-                  label="🏠 Your home" query={homeQuery} onQuery={setHomeQuery}
-                  picked={home} onPick={setHome} invalid={errorField === 'home'}
                 />
               </View>
               <Text style={[styles.label, { marginTop: 12 }]}>Date</Text>
@@ -699,22 +759,25 @@ export function GroupEventForm({
                   invalid={errorField === 'arriveBy'}
                 />
               </View>
-              <Pressable style={[styles.checkRow, { marginTop: 14 }]} onPress={() => setTwoWay(!twoWay)}>
-                <Text style={styles.checkbox}>{twoWay ? '☑' : '☐'}</Text>
-                <Text style={styles.checkLabel}>Two-way (also need a ride back)</Text>
-              </Pressable>
+              <View style={{ marginTop: 14 }}>
+                <ToggleRow
+                  label="Two-way"
+                  sub="Also need a ride home from this event"
+                  value={twoWay}
+                  onChange={setTwoWay}
+                />
+              </View>
               {twoWay && (
                 <View style={{ marginTop: 8 }} onLayout={onFieldLayout('leaveAt')}>
                   <TimeField
-                    label="The event lets out at" value={leaveThereAt} onChange={setLeaveThereAt}
+                    label="The ride home leaves at" value={leaveThereAt} onChange={setLeaveThereAt}
                     invalid={errorField === 'leaveAt'}
                   />
                 </View>
               )}
-              <Text style={[styles.sectionLabel]}>Your own participation</Text>
             </>
           )}
-          {mode === 'create' && <Text style={styles.sectionLabel}>Your own participation</Text>}
+          <Text style={styles.sectionLabel}>Your participation</Text>
           {mode !== 'create' && (
             <View style={{ marginTop: 8 }} onLayout={onFieldLayout('home')}>
               <AddressField
@@ -726,8 +789,8 @@ export function GroupEventForm({
           <View style={{ marginTop: 12 }} onLayout={onFieldLayout('participation')}>
             <ParticipantFields
               homeQuery={homeQuery} onHomeQuery={setHomeQuery} home={home} onHome={setHome}
-              earliestLeave={earliestLeave} setEarliestLeave={setEarliestLeave}
-              homeBy={homeBy} setHomeBy={setHomeBy}
+              earliestLeave={earliestLeave} setEarliestLeave={onEarliestLeaveChange}
+              homeBy={homeBy} setHomeBy={onHomeByChange}
               canDriveOut={canDriveOut} setCanDriveOut={setCanDriveOut}
               canDriveRet={canDriveRet} setCanDriveRet={setCanDriveRet}
               seats={seats} setSeats={setSeats}
@@ -778,9 +841,13 @@ const styles = StyleSheet.create({
   },
   pickedText: { flex: 1, fontSize: 14, color: '#166534' },
   pickedChange: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  checkRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  checkbox: { fontSize: 18, color: '#0f172a' },
-  checkLabel: { fontSize: 14, color: '#0f172a' },
+  toggleRow: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
+    paddingVertical: 8,
+  },
+  toggleLabel: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
+  toggleSub: { fontSize: 12, color: '#94a3b8', marginTop: 2 },
+  timeHint: { fontSize: 12, color: '#94a3b8', marginTop: 4 },
   dayChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: '#e2e8f0' },
   dayChipOn: { backgroundColor: '#0f172a', borderColor: '#0f172a' },
   dayChipText: { fontSize: 13, color: '#0f172a' },
