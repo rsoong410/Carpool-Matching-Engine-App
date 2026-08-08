@@ -36,7 +36,8 @@ export interface Trip {
   destination: Location;
   pickup: TimeWindow;
   arrival: TimeWindow;
-  seats: number;
+  seats: number;      // seats offered to OTHERS if this family drives
+  party_size: number; // how many of this family need the ride
   share_ok?: boolean; // rider: OK to share the car with others (default true)
 }
 
@@ -186,12 +187,18 @@ export interface ParticipantIn {
   origin: Location;
   out_earliest_leave?: string | null; // ISO — required to join the outbound leg
   ret_home_by?: string | null;        // ISO — required to join the return leg
+  // MY family's return pickup time ("my kid gets out at 6:00"); null = the
+  // event's default lets-out time. Return times vary per family — the solver
+  // clusters compatible times (within the event's cluster_wait_min) into
+  // shared cars.
+  ret_leave_at?: string | null;
   ret_destination?: Location | null;  // return drop-off; null = same as origin
   can_drive_out?: boolean;            // driving is per LEG — there vs back
   prefers_drive_out?: boolean;
   can_drive_ret?: boolean;
   prefers_drive_ret?: boolean;
-  seats?: number;
+  seats?: number;       // capacity you'd offer others if you drive
+  party_size?: number;  // how many of you need the ride
   share_ok?: boolean;
   join_outbound?: boolean;
   join_return?: boolean;
@@ -199,8 +206,9 @@ export interface ParticipantIn {
 
 /** What ONE person brings to a group event — never a pre-declared role,
  * just their own constraints. The algorithm (not the person) decides who
- * actually drives (see GroupEvent's doc comment). `out_earliest_leave` is
- * required to join the outbound leg, `ret_home_by` the return leg. */
+ * actually drives (see GroupEvent's doc comment). `join_outbound` /
+ * `join_return` say which legs they're on; `out_earliest_leave` and
+ * `ret_home_by` are OPTIONAL time constraints (blank = no preference). */
 export interface Participant {
   id: string;
   owner: string;
@@ -208,16 +216,23 @@ export interface Participant {
   origin: Location;
   out_earliest_leave: string | null;
   ret_home_by: string | null;
+  ret_leave_at: string | null;       // their own return pickup time; null = event default
   ret_destination: Location | null;  // null = dropped at their origin
   can_drive_out: boolean;
   prefers_drive_out: boolean;
   can_drive_ret: boolean;
   prefers_drive_ret: boolean;
-  seats: number;
+  seats: number;       // capacity offered to others if they drive
+  party_size: number;  // how many of them need the ride
   share_ok: boolean;
   join_outbound: boolean;
   join_return: boolean;
   status: 'joined' | 'left';
+  photo_base64: string | null;
+  avatar_emoji: string | null;
+  // Fairness surface: legs this family actually drove in the last 30 days
+  // (across all their events) — the same ledger the solver balances with.
+  drives_this_month: number;
 }
 
 /** A shared trip to one destination that several people join, each with
@@ -227,11 +242,27 @@ export interface Participant {
  * optional — an ad-hoc, code-shared group event needs no group at all. */
 /** One family's per-date drive answer: 'yes'/'no' override the static
  * that leg's can-drive for the occurrence; 'unsure' means "ask me again the day
- * before" (and is treated as a no when the solver runs for that date). */
+ * before" (and is treated as a no when the solver runs for that date).
+ * `state` is the OUTBOUND leg's answer, `state_ret` the RETURN leg's —
+ * "can you drive there?" and "can you drive back?" are independent
+ * questions with independent (possibly null/unanswered) answers. */
 export interface AvailabilityEntry {
   owner: string;
   occ_date: string; // real ISO date, e.g. '2026-07-07'
-  state: 'yes' | 'no' | 'unsure';
+  state: 'yes' | 'no' | 'unsure' | null;
+  state_ret: 'yes' | 'no' | 'unsure' | null;
+  // The day sheet's "I am riding: There/Back/Both" + how many, and "how many
+  // open seats" if driving — display/planning only for now, not yet fed
+  // into the solver's seat math.
+  ride_leg: 'outbound' | 'return' | 'both' | null;
+  ride_count: number | null;
+  seats_offered: number | null;       // open seats driving the outbound
+  seats_offered_ret: number | null;   // open seats driving the return
+  // Per-DATE return pickup time ("Tuesday my kid gets out at 6:00") — the
+  // weekly prompt writes these; overrides the participant's standing time.
+  ret_leave_at: string | null;
+  // Per-DATE outbound earliest-leave ("Wednesday we can't leave before 7:40").
+  out_earliest_leave: string | null;
 }
 
 /** One family's per-date drop-out ("not this Tuesday"). */
@@ -241,16 +272,63 @@ export interface ExceptionEntry {
   leg: 'outbound' | 'return' | 'both';
 }
 
+/** A pending request to join a leg, awaiting the affected driver's approval.
+ * The requester sees their own "waiting"; the approver (that driver) sees the
+ * incoming ask. */
+export interface JoinRequest {
+  id: string;
+  requester_owner: string;
+  requester_username: string | null;
+  leg: 'outbound' | 'return';
+  approver_owner: string;
+  seats: number;
+  party_size: number;
+  can_drive: boolean;
+  out_earliest_leave: string | null;
+  ret_home_by: string | null;
+  ret_leave_at: string | null; // their own return pickup time; null = event default
+}
+
+/** One family's manual car choice ("put me in Sarah's car") — a hard
+ * preference the solver honors when feasible; when it can't be, assignment
+ * falls back to automatic and the pin stays so the UI can say so. */
+export interface CarPin {
+  owner: string;
+  leg: 'outbound' | 'return';
+  occ_date: string | null; // null = every occurrence
+  target_driver_owner: string;
+  target_driver_username: string | null;
+}
+
+/** A rider asking to take over DRIVING a leg — the current driver must accept.
+ * `from_now_on` = also become the persistent default driver for the leg. */
+export interface DriveRequest {
+  id: string;
+  requester_owner: string;
+  requester_username: string | null;
+  leg: 'outbound' | 'return';
+  approver_owner: string;
+  approver_username: string | null;
+  from_now_on: boolean;
+  occ_date: string | null;
+}
+
 export interface GroupEvent {
   id: string;
   group_id: string | null;
   owner: string; // the creator's owner id
   title: string | null;
+  emoji: string | null; // chosen event emoji (replaces 🏁 on map/itinerary)
   destination: Location;
   days: number[]; // [] = one-time, else weekday set (0=Sun..6=Sat)
   two_way: boolean;
   out_arrive_by: string;              // the single shared "be there by" time
-  ret_leave_at: string | null;        // when the event lets out (two_way only)
+  ret_leave_at: string | null;        // the DEFAULT lets-out time (two_way only) —
+                                      // each family may set their own pickup time
+  // Return clustering: families whose pickup times are within this many
+  // minutes may share a car (the earlier family waits a little).
+  cluster_wait_min: number;
+  created_at: string;                 // ISO — a recurring series has no occurrences before this
   invite_code: string;
   // False when this event was posted to a group you belong to but you
   // haven't joined (yet) — rendered as an invitation card.
@@ -258,6 +336,9 @@ export interface GroupEvent {
   participants: Participant[];
   availability: AvailabilityEntry[]; // every per-date drive answer on this event
   exceptions: ExceptionEntry[];      // every per-date drop-out on this event
+  join_requests: JoinRequest[];      // pending driver-approval join requests
+  drive_requests: DriveRequest[];    // pending "let me drive this leg" requests
+  car_pins: CarPin[];                // manual "I want to ride with X" choices
 }
 
 /** A friend shared an event straight to you — preview it, then accept with
@@ -283,6 +364,9 @@ export interface ProposedMember {
 export interface ProposedCar {
   id: string; // the assignment id
   driver_owner: string;
+  // This CAR's own planned departure — return cars leave at different times
+  // now (each cluster goes when its kids get out). Null when unknown.
+  depart_at: string | null;
   members: ProposedMember[];
   // Null only when re-viewing a stale proposal whose manifest no longer
   // computes (someone changed their own numbers since); a fresh propose
@@ -302,4 +386,40 @@ export interface ProposedLeg {
 export interface ProposeResult {
   outbound: ProposedLeg | null;
   return_leg: ProposedLeg | null;
+}
+
+/** One joined event the weekly prompt should ask about (GET /weekly-prompt). */
+export interface WeeklyPromptEvent {
+  group_event_id: string;
+  title: string | null;
+  emoji: string | null;
+  place: string;
+  two_way: boolean;
+  out_arrive_by: string;
+  default_ret_leave_at: string | null; // the event's lets-out default
+  my_ret_leave_at: string | null;      // my standing per-family pickup time
+  my_out_earliest_leave: string | null; // my standing earliest-leave (outbound)
+  days: number[];                      // weekday pattern (0=Sun..6=Sat); [] = one-time
+  occ_dates: string[];                 // this week's real ISO dates
+  submitted: boolean;                  // already answered this week?
+}
+
+export interface WeeklyPromptResponse {
+  week_start: string; // ISO date of the week's Monday
+  events: WeeklyPromptEvent[];
+}
+
+/** One day's answers in a weekly-schedule submission — everything optional
+ * except the date; unanswered fields leave the static defaults in charge. */
+export interface WeeklyDayIn {
+  occ_date: string;
+  riding?: boolean; // false = skip this day entirely
+  ride_leg?: 'outbound' | 'return' | 'both' | null;
+  can_drive_out?: 'yes' | 'no' | 'unsure' | null;
+  can_drive_ret?: 'yes' | 'no' | 'unsure' | null;
+  ret_leave_at?: string | null; // this day's pickup time (ISO)
+  out_earliest_leave?: string | null; // this day's earliest-we-can-leave (ISO)
+  ride_count?: number | null;
+  seats_offered?: number | null;      // open seats driving the outbound
+  seats_offered_ret?: number | null;  // open seats driving the return
 }

@@ -51,7 +51,9 @@ export function MonthGrid({
   const grid = useMemo(() => buildGrid(visibleMonth), [visibleMonth]);
 
   return (
-    <View>
+    // The whole grid lives on a friendly white rounded card (both the main
+    // Calendar tab and an event's availability calendar share this look).
+    <View style={styles.card}>
       <View style={styles.monthHeader}>
         <Pressable onPress={() => setVisibleMonth((m) => addMonths(m, -1))} hitSlop={10} style={styles.monthNavBtn}>
           <Text style={styles.monthNavText}>‹</Text>
@@ -121,23 +123,32 @@ export function MonthGrid({
 }
 
 const styles = StyleSheet.create({
+  card: {
+    backgroundColor: '#fff', borderRadius: 24, paddingHorizontal: 10, paddingBottom: 10,
+    borderWidth: 1, borderColor: '#e2e8f0',
+    shadowColor: '#1e293b', shadowOpacity: 0.05, shadowRadius: 10,
+    shadowOffset: { width: 0, height: 3 }, elevation: 2,
+  },
   monthHeader: { flexDirection: 'row', alignItems: 'center', paddingTop: 12, paddingBottom: 8, gap: 4 },
   monthNavBtn: { paddingHorizontal: 6, paddingVertical: 2 },
-  monthNavText: { fontSize: 22, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  monthTitle: { flex: 1, fontSize: 18, color: '#111', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', textAlign: 'center' },
-  todayBtn: { position: 'absolute', right: 0, paddingHorizontal: 10, paddingVertical: 5, backgroundColor: '#eef2ff', borderRadius: 14 },
-  todayBtnText: { fontSize: 12, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  monthNavText: { fontSize: 22, color: '#4A90E2', fontWeight: '700' },
+  monthTitle: { flex: 1, fontSize: 18, color: '#111', fontWeight: '800', textAlign: 'center' },
+  todayBtn: { paddingHorizontal: 10, paddingVertical: 5, backgroundColor: '#eff6ff', borderRadius: 14 },
+  todayBtnText: { fontSize: 12, color: '#4A90E2', fontWeight: '700' },
   weekdayRow: { flexDirection: 'row', paddingBottom: 4 },
-  weekdayLabel: { flex: 1, textAlign: 'center', fontSize: 11, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  weekdayLabel: { flex: 1, textAlign: 'center', fontSize: 11, color: '#94a3b8', fontWeight: '700' },
   grid: { flexDirection: 'row', flexWrap: 'wrap' },
   dayCell: { width: `${100 / 7}%`, alignItems: 'center', paddingVertical: 4, gap: 3 },
-  dayNumWrap: { width: 30, height: 30, borderRadius: 15, alignItems: 'center', justifyContent: 'center' },
-  dayNumWrapSelected: { backgroundColor: '#3B6FF0' },
-  dayNumWrapToday: { borderWidth: 1.5, borderColor: '#3B6FF0' },
-  dayNum: { fontSize: 14, color: '#1e293b', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  // Soft CIRCLES, never square blocks — and today vs selected are clearly
+  // DIFFERENT looks: today = soft tinted circle with deep-blue number,
+  // selected = solid azure circle with a white number.
+  dayNumWrap: { width: 34, height: 34, borderRadius: 17, alignItems: 'center', justifyContent: 'center' },
+  dayNumWrapSelected: { backgroundColor: '#4A90E2', borderRadius: 17 },
+  dayNumWrapToday: { backgroundColor: '#eaf2fe', borderRadius: 17 },
+  dayNum: { fontSize: 14, color: '#1e293b', fontWeight: '600' },
   dayNumOutside: { color: '#cbd5e1' },
-  dayNumSelected: { color: '#fff', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
-  dayNumToday: { color: '#3B6FF0', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  dayNumSelected: { color: '#fff', fontWeight: '800' },
+  dayNumToday: { color: '#2F6FD6', fontWeight: '800' },
   dotsRow: { flexDirection: 'row', gap: 3, height: 7 },
   dot: { width: 7, height: 7, borderRadius: 3.5 },
 });

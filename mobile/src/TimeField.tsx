@@ -135,7 +135,7 @@ export function TimeField({
 }
 
 const styles = StyleSheet.create({
-  label: { fontSize: 13, color: '#64748b', fontFamily: 'Nunito_600SemiBold', fontWeight: '600', marginBottom: 4 },
+  label: { fontSize: 13, color: '#64748b', fontWeight: '600', marginBottom: 4 },
   row: { flexDirection: 'row', alignItems: 'center', gap: 6 },
   input: {
     flex: 1, borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
@@ -146,5 +146,5 @@ const styles = StyleSheet.create({
     borderWidth: 1, borderColor: '#cbd5e1', borderRadius: 10,
     paddingHorizontal: 12, paddingVertical: 10, backgroundColor: '#f8fafc',
   },
-  apText: { fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
+  apText: { fontSize: 14, fontWeight: '700', color: '#0f172a' },
 });

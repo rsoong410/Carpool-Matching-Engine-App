@@ -8,30 +8,51 @@
 
 import * as Clipboard from 'expo-clipboard';
 import { useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
-import { EditParticipationModal } from './EditParticipationModal';
+import { ConfirmConfig, ConfirmSheet } from './ConfirmSheet';
 import { Fab } from './Fab';
-import { GroupEventDetail } from './GroupEventDetail';
+import { eventEmoji, eventPlaceName } from './GroupEventDetail';
 import { GroupEventForm } from './GroupEventForm';
-import { avatarColor } from './theme';
-import { ChatThread, Friend, Group, GroupEvent } from './types';
+import { GroupEventPreview } from './GroupEventPreview';
+import { SUBHEAD, avatarColor } from './theme';
+import { ChatThread, Friend, Group, GroupEvent, Location } from './types';
+
+/** A group EVENT's logo is its chosen emoji, in a soft rounded tile — so the
+ * same icon identifies it here, on the map pill, and in its detail header.
+ * (A GROUP of people still gets the colored-initial circle, inline below.) */
+function EventAvatar({ event }: { event: GroupEvent }) {
+  return (
+    <View style={styles.eventLogo}>
+      <Text style={styles.eventLogoEmoji}>{eventEmoji(event)}</Text>
+    </View>
+  );
+}
 
 function GroupDetail({
   group,
   meId,
+  groupEvents,
   onClose,
   onLeaveOrRemove,
+  onDeleteGroup,
   onOpenChat,
+  onOpenEvent,
 }: {
   group: Group;
   meId: string;
+  groupEvents: GroupEvent[];
   onClose: () => void;
   onLeaveOrRemove: (memberOwner: string) => Promise<void>;
+  onDeleteGroup: () => Promise<void>;
   onOpenChat: (thread: ChatThread, title: string) => void;
+  onOpenEvent: (ge: GroupEvent) => void;
 }) {
   const [copied, setCopied] = useState(false);
+  const [confirm, setConfirm] = useState<ConfirmConfig | null>(null);
+  const [codeExpanded, setCodeExpanded] = useState(false);
   const iAmOwner = group.owner === meId;
+  const myEvents = groupEvents.filter((ge) => ge.group_id === group.id);
   async function share() {
     try {
       await Share.share({
@@ -39,15 +60,15 @@ function GroupDetail({
       });
     } catch { /* dismissed */ }
   }
-  function confirmLeave(memberOwner: string, isMe: boolean) {
-    Alert.alert(
-      isMe ? 'Leave this group?' : `Remove ${memberOwner}?`,
-      isMe ? "You can rejoin later with the group's code." : 'They can rejoin later with the group\'s code.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: isMe ? 'Leave' : 'Remove', style: 'destructive', onPress: () => onLeaveOrRemove(memberOwner) },
+  function confirmLeave(memberOwner: string, isMe: boolean, name: string) {
+    setConfirm({
+      title: isMe ? 'Leave this group?' : `Remove ${name}?`,
+      message: isMe ? "You can rejoin later with the group's code." : 'They can rejoin later with the group\'s code.',
+      actions: [
+        { label: 'Cancel', kind: 'cancel' },
+        { label: isMe ? 'Leave' : 'Remove', kind: 'destructive', onPress: () => onLeaveOrRemove(memberOwner) },
       ],
-    );
+    });
   }
   return (
     <Modal visible animationType="slide" onRequestClose={onClose}>
@@ -58,26 +79,28 @@ function GroupDetail({
             <Text style={styles.close}>Close</Text>
           </Pressable>
         </View>
-        <View style={styles.mintedBox}>
-          <Text style={styles.mintedLabel}>Invite code</Text>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
-            <Text style={styles.mintedCode}>{group.invite_code}</Text>
-            <Pressable onPress={async () => { await Clipboard.setStringAsync(group.invite_code); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
-              <Text style={styles.linkText}>{copied ? 'Copied ✓' : 'Copy'}</Text>
-            </Pressable>
-            <Pressable onPress={share}>
-              <Text style={styles.linkText}>Share</Text>
-            </Pressable>
-          </View>
-        </View>
-        <Pressable
-          onPress={() => { onClose(); onOpenChat({ kind: 'group', groupId: group.id }, group.name); }}
-          style={styles.groupChatBtn}
-        >
-          <Text style={styles.groupChatBtnText}>💬 Group chat</Text>
-        </Pressable>
-        <Text style={styles.sectionLabel}>{group.members.length} member{group.members.length === 1 ? '' : 's'}</Text>
         <ScrollView contentContainerStyle={{ paddingBottom: 32 }}>
+          <Text style={styles.sectionLabel}>
+            {myEvents.length > 0 ? `${myEvents.length} event${myEvents.length === 1 ? '' : 's'}` : 'Events'}
+          </Text>
+          {myEvents.length === 0 ? (
+            <Text style={styles.empty}>No events posted to this group yet.</Text>
+          ) : (
+            myEvents.map((ge) => (
+              <Pressable key={ge.id} onPress={() => onOpenEvent(ge)} style={styles.eventRow}>
+                <EventAvatar event={ge} />
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.name} numberOfLines={1}>{eventPlaceName(ge)}</Text>
+                  <Text style={styles.memberCount}>
+                    {ge.participants.filter((p) => p.status === 'joined').length} joined
+                  </Text>
+                </View>
+                <Text style={styles.chev}>›</Text>
+              </Pressable>
+            ))
+          )}
+
+          <Text style={styles.sectionLabel}>{group.members.length} member{group.members.length === 1 ? '' : 's'}</Text>
           {group.members.map((m) => {
             const isMe = m.owner === meId;
             return (
@@ -86,15 +109,58 @@ function GroupDetail({
                   {isMe ? 'You' : m.username ?? 'Someone'}{m.role === 'owner' ? ' · owner' : ''}
                 </Text>
                 {(isMe || iAmOwner) && !(iAmOwner && isMe && group.members.length > 1) && (
-                  <Pressable onPress={() => confirmLeave(m.owner, isMe)} hitSlop={8}>
+                  <Pressable onPress={() => confirmLeave(m.owner, isMe, m.username ?? 'this member')} hitSlop={8}>
                     <Text style={styles.remove}>{isMe ? 'Leave' : 'Remove'}</Text>
                   </Pressable>
                 )}
               </View>
             );
           })}
+
+          <Pressable
+            onPress={() => { onClose(); onOpenChat({ kind: 'group', groupId: group.id }, group.name); }}
+            style={[styles.groupChatBtn, { marginTop: 20 }]}
+          >
+            <Text style={styles.groupChatBtnText}>💬 Group chat</Text>
+          </Pressable>
+
+          <Pressable onPress={() => setCodeExpanded((v) => !v)} style={styles.codeToggle}>
+            <Text style={styles.codeToggleText}>Invite code {codeExpanded ? '▴' : '▾'}</Text>
+          </Pressable>
+          {codeExpanded && (
+            <View style={styles.mintedBox}>
+              <Text style={styles.mintedLabel}>Invite code</Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 4 }}>
+                <Text style={styles.mintedCode}>{group.invite_code}</Text>
+                <Pressable onPress={async () => { await Clipboard.setStringAsync(group.invite_code); setCopied(true); setTimeout(() => setCopied(false), 1500); }}>
+                  <Text style={styles.linkText}>{copied ? 'Copied ✓' : 'Copy'}</Text>
+                </Pressable>
+                <Pressable onPress={share}>
+                  <Text style={styles.linkText}>Share</Text>
+                </Pressable>
+              </View>
+            </View>
+          )}
+
+          {/* Delete the whole group — owner only. Events posted to it survive. */}
+          {iAmOwner && (
+            <Pressable
+              onPress={() => setConfirm({
+                title: 'Delete this group?',
+                message: 'The group and its chat disappear for everyone. Events you posted to it stay (they become code-only).',
+                actions: [
+                  { label: 'Cancel', kind: 'cancel' },
+                  { label: 'Delete group', kind: 'destructive', onPress: () => void onDeleteGroup() },
+                ],
+              })}
+              style={styles.deleteGroupBtn}
+            >
+              <Text style={styles.deleteGroupText}>Delete this group</Text>
+            </Pressable>
+          )}
         </ScrollView>
       </View>
+      <ConfirmSheet config={confirm} onClose={() => setConfirm(null)} />
     </Modal>
   );
 }
@@ -106,12 +172,15 @@ export function GroupsTab({
   onCreate,
   onRedeem,
   onLeaveOrRemove,
+  onDeleteGroup,
   friends = [],
   groupEvents,
   groupEventsLoading,
   onGroupEventChanged,
   onLeaveGroupEvent,
   onOpenChat,
+  onOpenJoinedEvent,
+  prefillHome = null,
 }: {
   groups: Group[];
   loading: boolean;
@@ -119,6 +188,7 @@ export function GroupsTab({
   onCreate: (name: string) => Promise<void>;
   onRedeem: (code: string) => Promise<void>;
   onLeaveOrRemove: (groupId: string, memberOwner: string) => Promise<void>;
+  onDeleteGroup: (groupId: string) => Promise<void>;
   groupEvents: GroupEvent[];
   groupEventsLoading: boolean;
   // Created, joined, or edited — the parent refreshes its own list from the
@@ -128,6 +198,14 @@ export function GroupsTab({
   onGroupEventChanged: (ge: GroupEvent) => void;
   onLeaveGroupEvent: (groupEventId: string) => Promise<void>;
   onOpenChat: (thread: ChatThread, title: string) => void;
+  // Open a JOINED event's detail. Routed UP to App so it renders the ONE
+  // shared GroupEventDetail with the same props (initial date, creator
+  // delete, …) the main screen uses — otherwise the two entry points showed
+  // subtly different detail screens.
+  onOpenJoinedEvent: (ge: GroupEvent) => void;
+  // The account's saved home — prefilled on the join form opened from a
+  // preview, so most people never have to type it.
+  prefillHome?: Location | null;
 }) {
   const [name, setName] = useState('');
   const [creating, setCreating] = useState(false);
@@ -144,9 +222,19 @@ export function GroupsTab({
   // The FAB's two flows — small centered modals instead of inline inputs.
   const [createGroupOpen, setCreateGroupOpen] = useState(false);
   const [joinGroupOpen, setJoinGroupOpen] = useState(false);
-  const [viewingGe, setViewingGe] = useState<GroupEvent | null>(null);
-  const [editingGe, setEditingGe] = useState<GroupEvent | null>(null);
-  const liveViewingGe = viewingGe ? groupEvents.find((g) => g.id === viewingGe.id) ?? null : null;
+  // Tapping an event you HAVEN'T joined opens this preview (description +
+  // everyone's homes on a map + people list) instead of the participant-only
+  // detail screen, which had no join affordance at all for a non-participant.
+  const [previewingGe, setPreviewingGe] = useState<GroupEvent | null>(null);
+  const livePreviewingGe = previewingGe ? groupEvents.find((g) => g.id === previewingGe.id) ?? null : null;
+  const [joiningGe, setJoiningGe] = useState<GroupEvent | null>(null);
+  // A JOINED event opens the shared detail (routed up to App); an unjoined one
+  // opens the local preview. Keeping the joined detail in ONE place (App) is
+  // what makes the main-screen and Groups-page detail identical.
+  function openEvent(ge: GroupEvent) {
+    if (ge.joined) onOpenJoinedEvent(ge);
+    else setPreviewingGe(ge);
+  }
 
   async function create() {
     const trimmed = name.trim();
@@ -193,9 +281,13 @@ export function GroupsTab({
           <Text style={styles.empty}>None yet — create one or join with a code below.</Text>
         ) : (
           groupEvents.map((ge) => (
-            <Pressable key={ge.id} onPress={() => setViewingGe(ge)} style={styles.row}>
-              <Text style={styles.name} numberOfLines={1}>{ge.title || ge.destination.label || 'Group event'}</Text>
-              <Text style={styles.memberCount}>{ge.participants.length} joined ›</Text>
+            <Pressable key={ge.id} onPress={() => openEvent(ge)} style={styles.eventRow}>
+              <EventAvatar event={ge} />
+              <View style={{ flex: 1 }}>
+                <Text style={styles.name} numberOfLines={1}>{eventPlaceName(ge)}</Text>
+                <Text style={styles.memberCount}>{ge.participants.length} joined</Text>
+              </View>
+              <Text style={styles.chev}>›</Text>
             </Pressable>
           ))
         )}
@@ -300,23 +392,21 @@ export function GroupsTab({
           onDone={(ge) => { onGroupEventChanged(ge); setGeForm(null); }}
         />
       )}
-      {liveViewingGe && (
-        <GroupEventDetail
-          event={liveViewingGe}
-          meId={meId}
-          onClose={() => setViewingGe(null)}
-          onEditMine={() => setEditingGe(liveViewingGe)}
-          onLeave={async () => { await onLeaveGroupEvent(liveViewingGe.id); setViewingGe(null); }}
-          onEventChanged={onGroupEventChanged}
+      {livePreviewingGe && (
+        <GroupEventPreview
+          event={livePreviewingGe}
+          onClose={() => setPreviewingGe(null)}
+          onJoin={() => { setJoiningGe(livePreviewingGe); setPreviewingGe(null); }}
         />
       )}
-      {editingGe && (
-        <EditParticipationModal
+      {joiningGe && (
+        <GroupEventForm
           owner={meId}
-          event={editingGe}
-          mine={editingGe.participants.find((p) => p.owner === meId)!}
-          onClose={() => setEditingGe(null)}
-          onSaved={(ge) => { onGroupEventChanged(ge); setEditingGe(null); }}
+          mode="broadcast"
+          inviteEvent={joiningGe}
+          prefillHome={prefillHome}
+          onClose={() => setJoiningGe(null)}
+          onDone={(ge) => { onGroupEventChanged(ge); setJoiningGe(null); onOpenJoinedEvent(ge); }}
         />
       )}
 
@@ -324,12 +414,15 @@ export function GroupsTab({
         <GroupDetail
           group={liveViewing}
           meId={meId}
+          groupEvents={groupEvents}
           onOpenChat={onOpenChat}
+          onOpenEvent={(ge) => { setViewing(null); openEvent(ge); }}
           onClose={() => setViewing(null)}
           onLeaveOrRemove={async (memberOwner) => {
             await onLeaveOrRemove(liveViewing.id, memberOwner);
             if (memberOwner === meId) setViewing(null);
           }}
+          onDeleteGroup={async () => { await onDeleteGroup(liveViewing.id); setViewing(null); }}
         />
       )}
     </View>
@@ -337,56 +430,76 @@ export function GroupsTab({
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#f7f8fc', paddingHorizontal: 16, paddingTop: 16 },
-  title: { fontSize: 22, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 12 },
+  // Standardized top inset — every tab's title starts at the same height
+  // (matches the weekly planner; 16 sat the title under the status bar).
+  screen: { flex: 1, backgroundColor: '#f7f8fc', paddingHorizontal: 16, paddingTop: 44 },
+  title: { fontSize: 22, fontWeight: '800', color: '#111', marginBottom: 12 },
   handleRow: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
     paddingHorizontal: 16, paddingTop: 56, paddingBottom: 8,
   },
-  close: { fontSize: 15, color: '#3B6FF0', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  mintedBox: { marginHorizontal: 16, backgroundColor: '#eef2ff', borderRadius: 10, padding: 12 },
-  mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  mintedCode: { fontSize: 20, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  close: { fontSize: 15, color: '#4A90E2', fontWeight: '600' },
+  mintedBox: { marginHorizontal: 16, backgroundColor: '#eff6ff', borderRadius: 10, padding: 12 },
+  mintedLabel: { fontSize: 12, color: '#2F6FD6', fontWeight: '600' },
+  mintedCode: { fontSize: 20, letterSpacing: 3, color: '#1e3a8a', fontWeight: '800' },
   groupCard: {
     flexDirection: 'row', alignItems: 'center', gap: 12,
     backgroundColor: '#fff', borderRadius: 16, padding: 14, marginBottom: 10,
     borderWidth: 1, borderColor: '#e2e8f0',
   },
-  groupCardName: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  groupCardName: { fontSize: 17, fontWeight: '800', color: '#0f172a' },
   groupCardMeta: { fontSize: 13, color: '#64748b', marginTop: 2 },
   avatarCircle: {
     width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center',
   },
-  avatarInitial: { color: '#fff', fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
-  chev: { fontSize: 22, color: '#cbd5e1', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  avatarInitial: { color: '#fff', fontSize: 18, fontWeight: '800' },
+  // The event's emoji logo — a soft blue rounded tile, matching the map pill.
+  eventLogo: {
+    width: 44, height: 44, borderRadius: 14, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: '#eff6ff',
+  },
+  eventLogoEmoji: { fontSize: 22 },
+  chev: { fontSize: 22, color: '#cbd5e1', fontWeight: '700' },
+  eventRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: '#fff', borderRadius: 14, padding: 12, marginBottom: 8,
+    borderWidth: 1, borderColor: '#e2e8f0',
+  },
+  codeToggle: { alignItems: 'center', paddingVertical: 12, marginTop: 12 },
+  codeToggleText: { fontSize: 13, color: '#4A90E2', fontWeight: '700' },
+  deleteGroupBtn: {
+    marginTop: 24, marginBottom: 8, backgroundColor: '#fef2f2', borderRadius: 12,
+    paddingVertical: 14, alignItems: 'center', borderWidth: 1, borderColor: '#fecaca',
+  },
+  deleteGroupText: { fontSize: 15, color: '#dc2626', fontWeight: '800' },
   miniBackdrop: {
     flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center',
   },
   miniCard: { width: '84%', backgroundColor: '#fff', borderRadius: 18, padding: 18 },
-  miniTitle: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 10 },
+  miniTitle: { fontSize: 17, fontWeight: '800', color: '#111', marginBottom: 10 },
   miniInput: {
     borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
     paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
   },
   miniBtn: {
-    backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12,
+    backgroundColor: '#e6effc', borderRadius: 14, paddingVertical: 13,
     alignItems: 'center', marginTop: 12,
   },
-  miniBtnText: { color: '#fff', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  miniBtnText: { color: '#2F6FD6', fontSize: 15, fontWeight: '700' },
   groupChatBtn: {
-    marginTop: 12, backgroundColor: '#3B6FF0', borderRadius: 12,
-    paddingVertical: 11, alignItems: 'center',
+    marginTop: 12, backgroundColor: '#e6effc', borderRadius: 14,
+    paddingVertical: 12, alignItems: 'center',
   },
-  groupChatBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  linkText: { fontSize: 14, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  inviteBtn: { backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
-  inviteBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  inviteBtnOutline: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#3B6FF0' },
-  inviteBtnOutlineText: { color: '#3B6FF0' },
+  groupChatBtnText: { color: '#2F6FD6', fontSize: 14, fontWeight: '700' },
+  linkText: { fontSize: 14, color: '#4A90E2', fontWeight: '700' },
+  inviteBtn: { backgroundColor: '#e6effc', borderRadius: 14, paddingVertical: 13, alignItems: 'center' },
+  inviteBtnText: { color: '#2F6FD6', fontSize: 14, fontWeight: '700' },
+  inviteBtnOutline: { backgroundColor: '#fff', borderWidth: 1, borderColor: '#c4dbf8' },
+  inviteBtnOutlineText: { color: '#4A90E2' },
   divider: { height: 1, backgroundColor: '#e2e8f0', marginVertical: 20 },
   sectionLabel: {
-    fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
-    textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 20, marginBottom: 8,
+    ...SUBHEAD,
+    marginTop: 20, marginBottom: 8,
   },
   addRow: { flexDirection: 'row', gap: 8 },
   addInput: {
@@ -394,14 +507,14 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
   },
   addBtn: { backgroundColor: '#0f172a', borderRadius: 10, paddingHorizontal: 18, justifyContent: 'center' },
-  addBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  addBtnText: { color: '#fff', fontSize: 14, fontWeight: '700' },
   error: { color: '#dc2626', fontSize: 13, marginTop: 8 },
   empty: { textAlign: 'center', color: '#94a3b8', marginTop: 24, fontSize: 14 },
   row: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 12,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
   },
-  name: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a', flex: 1 },
+  name: { fontSize: 15, fontWeight: '700', color: '#0f172a', flex: 1 },
   memberCount: { fontSize: 13, color: '#94a3b8' },
-  remove: { fontSize: 13, color: '#dc2626', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  remove: { fontSize: 13, color: '#dc2626', fontWeight: '600' },
 });

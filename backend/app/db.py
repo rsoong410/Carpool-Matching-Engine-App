@@ -160,6 +160,22 @@ def init_db() -> None:
                    created_at           TEXT NOT NULL
                )"""
         )
+        # Migration: a chosen emoji for the event (school/sport/work/…), shown
+        # in place of the generic 🏁 destination flag on the map + itinerary +
+        # headers. NULL = none picked (fall back to 🏁).
+        ge_cols2 = {r["name"] for r in conn.execute("PRAGMA table_info(group_events)").fetchall()}
+        if "emoji" not in ge_cols2:
+            conn.execute("ALTER TABLE group_events ADD COLUMN emoji TEXT")
+        # Migration: cluster_wait_min — the return-leg clustering knob. Two
+        # families whose individual pickup ("lets out") times are within this
+        # many minutes of each other MAY share a return car (the earlier one
+        # waits); further apart means separate cars. `ret_leave_at` is now the
+        # event's DEFAULT lets-out time — each participant may override it
+        # with their own `ret_leave_at` (see event_participants below).
+        if "cluster_wait_min" not in ge_cols2:
+            conn.execute(
+                "ALTER TABLE group_events ADD COLUMN cluster_wait_min INTEGER NOT NULL DEFAULT 20"
+            )
         # One row per person who's joined a group event, carrying everything
         # that USED to be pre-declared on a Trip (origin, seats, share_ok) plus
         # what's new here: their own preferred windows for each leg, whether
@@ -192,6 +208,19 @@ def init_db() -> None:
                    UNIQUE (group_event_id, owner)
                )"""
         )
+        # Migration: party_size — how many of this family actually need the
+        # ride. Separate from `seats` (what they'd OFFER others if they drove);
+        # the two were conflated into `seats`, which is wrong because the solver
+        # decides the role. Defaults to 1 (the old implicit assumption).
+        ep_cols = {r["name"] for r in conn.execute("PRAGMA table_info(event_participants)").fetchall()}
+        if "party_size" not in ep_cols:
+            conn.execute("ALTER TABLE event_participants ADD COLUMN party_size INTEGER NOT NULL DEFAULT 1")
+        # Migration: per-family return departure time ("my kid gets picked up
+        # at 6:00"). NULL = the event's own ret_leave_at (the default lets-out
+        # time). The return solver clusters families by THIS time + geography
+        # instead of assuming one shared boarding moment.
+        if "ret_leave_at" not in ep_cols:
+            conn.execute("ALTER TABLE event_participants ADD COLUMN ret_leave_at TEXT")
         # Propose-then-confirm: the solver (group_matcher.assign_roles)
         # computes a proposed driver + ordered riders for ONE leg, persisted
         # here so a re-fetch doesn't silently recompute a different answer
@@ -222,6 +251,60 @@ def init_db() -> None:
                    PRIMARY KEY (assignment_id, owner)
                )"""
         )
+        # Migration: depart_at — each CAR's own planned departure. Return legs
+        # are no longer one shared boarding moment: each cluster's car leaves
+        # when ITS families' kids get out, so the departure belongs on the car
+        # row, not the event. NULL on rows that predate this (or outbound rows
+        # where the timeline already carries it).
+        a_cols = {r["name"] for r in conn.execute("PRAGMA table_info(assignments)").fetchall()}
+        if "depart_at" not in a_cols:
+            conn.execute("ALTER TABLE assignments ADD COLUMN depart_at TEXT")
+        # One row per (event, leg, date, driver) actually DRIVEN — the
+        # fairness ledger. Written when a past occurrence is frozen (history,
+        # not plans: a proposed assignment someone backed out of never counts).
+        # `people_carried` = Σ party_size of the riders they hauled, for
+        # load-weighted fairness later; 0 = drove alone.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS drive_history (
+                   group_event_id TEXT NOT NULL,
+                   leg            TEXT NOT NULL,   -- 'outbound' | 'return'
+                   occ_date       TEXT NOT NULL,   -- real ISO date
+                   owner          TEXT NOT NULL,   -- who drove
+                   people_carried INTEGER NOT NULL DEFAULT 0,
+                   recorded_at    TEXT NOT NULL,
+                   PRIMARY KEY (group_event_id, leg, occ_date, owner)
+               )"""
+        )
+        # Manual opt-in ("I want to hop in Sarah's car"): a rider pinning
+        # themselves to a specific driver's car for a leg. occ_date NULL =
+        # series-wide; a dated pin overrides a series pin for that date. The
+        # solver honors a pin as a hard preference when feasible; an
+        # infeasible pin degrades to normal auto-assignment (the pin row
+        # stays, so the UI can say "couldn't seat you with Sarah").
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS car_pins (
+                   group_event_id      TEXT NOT NULL,
+                   owner               TEXT NOT NULL,   -- the rider doing the choosing
+                   leg                 TEXT NOT NULL,   -- 'outbound' | 'return'
+                   occ_date            TEXT,            -- NULL = every occurrence
+                   target_driver_owner TEXT NOT NULL,   -- whose car they want
+                   created_at          TEXT NOT NULL
+               )"""
+        )
+        # The weekly prompt's bookkeeping: has this family answered "what's
+        # your schedule this week?" for this event yet? The ANSWERS themselves
+        # land as occurrence_availability / occurrence_exceptions rows (the
+        # per-date model that already exists); this table only tracks
+        # submission so the client knows whether to prompt.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS weekly_submissions (
+                   owner          TEXT NOT NULL,
+                   group_event_id TEXT NOT NULL,
+                   week_start     TEXT NOT NULL,   -- ISO date of the week's Monday
+                   submitted_at   TEXT NOT NULL,
+                   PRIMARY KEY (owner, group_event_id, week_start)
+               )"""
+        )
         # A participant dropping out of a SINGLE occurrence of a recurring
         # group event ("not this Tuesday") without leaving the whole series.
         # `leg` lets someone skip just one direction that day ('outbound' or
@@ -237,19 +320,122 @@ def init_db() -> None:
                    PRIMARY KEY (group_event_id, owner, occ_date, leg)
                )"""
         )
-        # Per-DATE drive availability: a participant's static `can_drive` says
-        # "we can generally drive"; this overrides it for one occurrence —
-        # 'yes' (can drive that day, even if statically no), 'no' (can't that
-        # day), or 'unsure' (don't count on me — the app asks again the day
-        # before). Attendance itself is occurrence_exceptions' job, not this.
+        # Per-DATE drive availability: a participant's static `can_drive_out`/
+        # `can_drive_ret` says "we can generally drive"; `state`/`state_ret`
+        # override those for one occurrence, PER LEG — 'yes' (can drive that
+        # day even if statically no), 'no' (can't that day), or 'unsure'
+        # (don't count on me). Two separate columns (not one shared answer)
+        # because "can you drive there?" and "can you drive back?" are
+        # genuinely different questions with different answers. Attendance
+        # itself is occurrence_exceptions' job, not this.
         conn.execute(
             """CREATE TABLE IF NOT EXISTS occurrence_availability (
                    group_event_id TEXT NOT NULL,
                    owner          TEXT NOT NULL,
                    occ_date       TEXT NOT NULL,   -- real ISO date
-                   state          TEXT NOT NULL,   -- 'yes' | 'no' | 'unsure'
+                   state          TEXT,            -- outbound: 'yes' | 'no' | 'unsure' | null = unanswered
+                   state_ret      TEXT,             -- return: same values, independent of `state`
+                   -- Per-date overrides of the static participant fields,
+                   -- answered from the day's own "are you riding?" question —
+                   -- display/planning only for now (not yet consumed by the
+                   -- solver's seat math), null = unanswered.
+                   ride_leg       TEXT,             -- 'outbound' | 'return' | 'both'
+                   ride_count     INTEGER,          -- riders THIS family brings that day
+                   seats_offered  INTEGER,          -- open seats if driving the outbound that day
+                   seats_offered_ret INTEGER,       -- open seats if driving the return that day
+                   ret_leave_at   TEXT,             -- per-DATE return pickup time override
+                   out_earliest_leave TEXT,         -- per-DATE "earliest we can leave" (outbound)
                    created_at     TEXT NOT NULL,
                    PRIMARY KEY (group_event_id, owner, occ_date)
+               )"""
+        )
+        # Migration: state_ret is new (driving there/back used to share one
+        # `state` column, NOT NULL) — SQLite can't relax a NOT NULL
+        # constraint via ALTER TABLE, so an existing dev db's table gets
+        # recreated (per-date answers are demo data; loss is accepted, same
+        # stance as the group_events self-heal above).
+        oa_cols_info = conn.execute("PRAGMA table_info(occurrence_availability)").fetchall()
+        oa_cols = {r["name"] for r in oa_cols_info}
+        state_notnull = any(r["name"] == "state" and r["notnull"] for r in oa_cols_info)
+        if "state_ret" not in oa_cols or state_notnull:
+            conn.execute("DROP TABLE occurrence_availability")
+            conn.execute(
+                """CREATE TABLE occurrence_availability (
+                       group_event_id TEXT NOT NULL,
+                       owner          TEXT NOT NULL,
+                       occ_date       TEXT NOT NULL,
+                       state          TEXT,
+                       state_ret      TEXT,
+                       ride_leg       TEXT,
+                       ride_count     INTEGER,
+                       seats_offered  INTEGER,
+                       seats_offered_ret INTEGER,
+                       ret_leave_at   TEXT,
+                       out_earliest_leave TEXT,
+                       created_at     TEXT NOT NULL,
+                       PRIMARY KEY (group_event_id, owner, occ_date)
+                   )"""
+            )
+        else:
+            for col, typ in (
+                ("ride_leg", "TEXT"), ("ride_count", "INTEGER"), ("seats_offered", "INTEGER"),
+                # Per-date override of the participant's return departure time —
+                # this is where the weekly prompt's "Tuesday pickup is 6:00,
+                # Thursday is 3:00" answers land.
+                ("ret_leave_at", "TEXT"),
+                # Per-date override of the participant's OUTBOUND earliest-leave
+                # ("Wednesday we can't leave before 7:40").
+                ("out_earliest_leave", "TEXT"),
+                # Open seats offered on the RETURN leg that day (seats_offered
+                # covers the outbound) — display/planning only, like it.
+                ("seats_offered_ret", "INTEGER"),
+            ):
+                if col not in oa_cols:
+                    conn.execute(f"ALTER TABLE occurrence_availability ADD COLUMN {col} {typ}")
+        # A request to join a leg that needs a DRIVER's approval before it's
+        # committed. The requester's would-be inputs live here (not on their
+        # participation) so they stay OUT of the solved route until approved.
+        # `approver_owner` is the affected driver who must say yes; when a join
+        # wouldn't displace/burden any existing driver it's auto-approved and no
+        # row is ever created. One pending request per (event, requester, leg).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS join_requests (
+                   id                 TEXT PRIMARY KEY,
+                   group_event_id     TEXT NOT NULL,
+                   requester_owner    TEXT NOT NULL,
+                   leg                TEXT NOT NULL,   -- 'outbound' | 'return'
+                   approver_owner     TEXT NOT NULL,   -- the driver whose car changes
+                   out_earliest_leave TEXT,
+                   ret_home_by        TEXT,
+                   seats              INTEGER NOT NULL DEFAULT 1,
+                   can_drive          INTEGER NOT NULL DEFAULT 0,
+                   created_at         TEXT NOT NULL
+               )"""
+        )
+        # Migration: the requester's party size travels with the request, so
+        # approving it commits the same numbers the preview solved with.
+        jr_cols = {r["name"] for r in conn.execute("PRAGMA table_info(join_requests)").fetchall()}
+        if "party_size" not in jr_cols:
+            conn.execute("ALTER TABLE join_requests ADD COLUMN party_size INTEGER NOT NULL DEFAULT 1")
+        # Migration: a return-leg joiner's own pickup time travels with the
+        # request (same reason party_size does — approval must commit exactly
+        # what the preview solved with). NULL = the event's default lets-out.
+        if "ret_leave_at" not in jr_cols:
+            conn.execute("ALTER TABLE join_requests ADD COLUMN ret_leave_at TEXT")
+        # A rider asking to take over DRIVING a leg from the current driver.
+        # `approver_owner` is that current driver, who must accept the switch.
+        # `from_now_on` = also become the persistent default driver for the leg
+        # (sets prefers_drive), vs. just this one occurrence (`occ_date`).
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS drive_requests (
+                   id                 TEXT PRIMARY KEY,
+                   group_event_id     TEXT NOT NULL,
+                   requester_owner    TEXT NOT NULL,
+                   leg                TEXT NOT NULL,   -- 'outbound' | 'return'
+                   approver_owner     TEXT NOT NULL,   -- the current driver being asked to hand over
+                   from_now_on        INTEGER NOT NULL DEFAULT 0,
+                   occ_date           TEXT,            -- the occurrence this is for (one-time switches)
+                   created_at         TEXT NOT NULL
                )"""
         )
         # Thread-keyed chat, decoupled from the legacy per-request `messages`
@@ -371,6 +557,55 @@ def get_username(uid: str) -> str | None:
     finally:
         conn.close()
     return row["username"] if row else None
+
+
+def get_usernames(uids: list[str]) -> dict[str, str | None]:
+    """id -> username for many users in ONE query/connection. The hot poll
+    path (GET /group-events) resolves every participant/requester name on
+    every tick — doing that one `get_username` (one connection) at a time
+    was several connections per person per event per 8s poll. Unknown ids
+    come back as None, same as `get_username`."""
+    uids = list(dict.fromkeys(uids))  # de-dupe, keep order
+    out: dict[str, str | None] = {u: None for u in uids}
+    if not uids:
+        return out
+    conn = _connect()
+    try:
+        placeholders = ",".join("?" for _ in uids)
+        rows = conn.execute(
+            f"SELECT id, username FROM users WHERE id IN ({placeholders})",  # noqa: S608 — placeholders only
+            uids,
+        ).fetchall()
+    finally:
+        conn.close()
+    for r in rows:
+        out[r["id"]] = r["username"]
+    return out
+
+
+def get_profiles(uids: list[str]) -> dict[str, dict]:
+    """id -> profile dict (same shape as `get_profile`) for many users in ONE
+    query/connection — the batch companion, for the same poll-path reason as
+    `get_usernames`. Unknown ids are simply absent from the result."""
+    uids = list(dict.fromkeys(uids))
+    if not uids:
+        return {}
+    conn = _connect()
+    try:
+        placeholders = ",".join("?" for _ in uids)
+        rows = conn.execute(
+            f"SELECT id, {', '.join(_PROFILE_COLS)} FROM users WHERE id IN ({placeholders})",  # noqa: S608
+            uids,
+        ).fetchall()
+    finally:
+        conn.close()
+    out: dict[str, dict] = {}
+    for row in rows:
+        p = {c: row[c] for c in _PROFILE_COLS}
+        # Same NULL-means-True rule as get_profile.
+        p["auto_accept_invites"] = p["auto_accept_invites"] is None or bool(p["auto_accept_invites"])
+        out[row["id"]] = p
+    return out
 
 
 _PROFILE_COLS = (
@@ -637,6 +872,29 @@ def remove_group_member(group_id: str, owner: str) -> bool:
         conn.close()
 
 
+def delete_group(group_id: str) -> bool:
+    """Delete a group: its membership, its group chat (messages + read
+    markers), and the group row. Events that were POSTED to the group are NOT
+    deleted — they're DETACHED (group_id -> NULL) so they live on as code-only
+    events and families relying on those rides don't lose them. One connection
+    so a crash can't half-delete."""
+    conn = _connect()
+    try:
+        conn.execute("UPDATE group_events SET group_id = NULL WHERE group_id = ?", (group_id,))
+        conn.execute(
+            "DELETE FROM chat_messages WHERE thread_kind = 'group' AND thread_key = ?", (group_id,)
+        )
+        conn.execute(
+            "DELETE FROM chat_reads WHERE thread_kind = 'group' AND thread_key = ?", (group_id,)
+        )
+        conn.execute("DELETE FROM group_members WHERE group_id = ?", (group_id,))
+        cur = conn.execute("DELETE FROM groups WHERE id = ?", (group_id,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
 # --- Group events + participants ---------------------------------------------
 # The shared spine (one destination + shared windows) plus one row per person
 # who's joined it — each participant brings their OWN origin/times/can-drive,
@@ -646,10 +904,10 @@ def remove_group_member(group_id: str, owner: str) -> bool:
 
 _PARTICIPANT_COLS = {
     "origin_lat", "origin_lng", "origin_label",
-    "out_earliest_leave", "ret_home_by",
+    "out_earliest_leave", "ret_home_by", "ret_leave_at",
     "ret_dest_lat", "ret_dest_lng", "ret_dest_label",
     "can_drive_out", "prefers_drive_out", "can_drive_ret", "prefers_drive_ret",
-    "seats", "share_ok", "join_outbound", "join_return",
+    "seats", "party_size", "share_ok", "join_outbound", "join_return",
 }
 
 
@@ -657,7 +915,7 @@ def create_group_event(
     owner: str, group_event_id: str, group_id: str | None, title: str | None,
     dest_lat: float, dest_lng: float, dest_label: str | None, days: list[int],
     two_way: bool, out_arrive_by: str, ret_leave_at: str | None,
-    creator_participant: dict,
+    creator_participant: dict, emoji: str | None = None, cluster_wait_min: int = 20,
 ) -> str:
     """Create the event spine AND join its creator as the first participant
     (their own origin/windows/can-drive come from `creator_participant`, same
@@ -670,11 +928,13 @@ def create_group_event(
         conn.execute(
             """INSERT INTO group_events
                (id, group_id, owner, title, dest_lat, dest_lng, dest_label, days,
-                two_way, out_arrive_by, ret_leave_at, invite_code, created_at)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                two_way, out_arrive_by, ret_leave_at, invite_code, created_at, emoji,
+                cluster_wait_min)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 group_event_id, group_id, owner, title, dest_lat, dest_lng, dest_label,
-                json.dumps(days), int(two_way), out_arrive_by, ret_leave_at, code, now,
+                json.dumps(days), int(two_way), out_arrive_by, ret_leave_at, code, now, emoji,
+                cluster_wait_min,
             ),
         )
         conn.commit()
@@ -696,6 +956,34 @@ def get_group_event_by_invite_code(code: str) -> sqlite3.Row | None:
     conn = _connect()
     try:
         return conn.execute("SELECT * FROM group_events WHERE invite_code = ?", (code,)).fetchone()
+    finally:
+        conn.close()
+
+
+def update_group_event(
+    group_event_id: str, title: str | None, dest_lat: float, dest_lng: float,
+    dest_label: str | None, days: list[int], two_way: bool, out_arrive_by: str,
+    ret_leave_at: str | None, emoji: str | None = None, cluster_wait_min: int = 20,
+) -> None:
+    """Overwrite the event's own plan fields (place, days, times, two-way) in
+    place — same id and invite code, participants untouched. Creator-only edit,
+    gated in the endpoint. Doesn't touch anyone's participation, but the caller
+    should re-solve afterward since times/place changing can change who fits."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """UPDATE group_events
+               SET title = ?, dest_lat = ?, dest_lng = ?, dest_label = ?, days = ?,
+                   two_way = ?, out_arrive_by = ?, ret_leave_at = ?, emoji = ?,
+                   cluster_wait_min = ?
+               WHERE id = ?""",
+            (
+                title, dest_lat, dest_lng, dest_label, json.dumps(days),
+                int(two_way), out_arrive_by, ret_leave_at, emoji, cluster_wait_min,
+                group_event_id,
+            ),
+        )
+        conn.commit()
     finally:
         conn.close()
 
@@ -747,7 +1035,12 @@ def delete_group_event(group_event_id: str) -> bool:
         conn.execute("DELETE FROM assignments WHERE group_event_id = ?", (group_event_id,))
         conn.execute("DELETE FROM occurrence_exceptions WHERE group_event_id = ?", (group_event_id,))
         conn.execute("DELETE FROM occurrence_availability WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM join_requests WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM drive_requests WHERE group_event_id = ?", (group_event_id,))
         conn.execute("DELETE FROM event_invites WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM car_pins WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM drive_history WHERE group_event_id = ?", (group_event_id,))
+        conn.execute("DELETE FROM weekly_submissions WHERE group_event_id = ?", (group_event_id,))
         conn.execute("DELETE FROM event_participants WHERE group_event_id = ?", (group_event_id,))
         cur = conn.execute("DELETE FROM group_events WHERE id = ?", (group_event_id,))
         conn.commit()
@@ -830,6 +1123,120 @@ def set_participant_status(group_event_id: str, owner: str, status: str) -> bool
         conn.close()
 
 
+# --- Join requests (driver-approved joins) ------------------------------
+
+def create_join_request(
+    group_event_id: str, requester_owner: str, leg: str, approver_owner: str,
+    out_earliest_leave: str | None, ret_home_by: str | None, seats: int, can_drive: bool,
+    party_size: int = 1, ret_leave_at: str | None = None,
+) -> str:
+    """Record a pending join request (one per event+requester+leg — a repeat
+    replaces the old one). Returns the request id."""
+    conn = _connect()
+    try:
+        conn.execute(
+            "DELETE FROM join_requests WHERE group_event_id = ? AND requester_owner = ? AND leg = ?",
+            (group_event_id, requester_owner, leg),
+        )
+        rid = uuid4().hex
+        conn.execute(
+            """INSERT INTO join_requests
+               (id, group_event_id, requester_owner, leg, approver_owner,
+                out_earliest_leave, ret_home_by, seats, can_drive, created_at, party_size,
+                ret_leave_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (rid, group_event_id, requester_owner, leg, approver_owner,
+             out_earliest_leave, ret_home_by, seats, int(can_drive),
+             datetime.now().isoformat(), party_size, ret_leave_at),
+        )
+        conn.commit()
+        return rid
+    finally:
+        conn.close()
+
+
+def list_join_requests(group_event_id: str) -> list[sqlite3.Row]:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM join_requests WHERE group_event_id = ? ORDER BY created_at",
+            (group_event_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_join_request(request_id: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM join_requests WHERE id = ?", (request_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def delete_join_request(request_id: str) -> None:
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM join_requests WHERE id = ?", (request_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def create_drive_request(
+    group_event_id: str, requester_owner: str, leg: str, approver_owner: str,
+    from_now_on: bool, occ_date: str | None,
+) -> str:
+    """Record a rider's request to take over driving a leg (one per event+
+    requester+leg — a repeat replaces the old one). Returns the request id."""
+    conn = _connect()
+    try:
+        conn.execute(
+            "DELETE FROM drive_requests WHERE group_event_id = ? AND requester_owner = ? AND leg = ?",
+            (group_event_id, requester_owner, leg),
+        )
+        rid = uuid4().hex
+        conn.execute(
+            """INSERT INTO drive_requests
+               (id, group_event_id, requester_owner, leg, approver_owner, from_now_on, occ_date, created_at)
+               VALUES (?,?,?,?,?,?,?,?)""",
+            (rid, group_event_id, requester_owner, leg, approver_owner,
+             int(from_now_on), occ_date, datetime.now().isoformat()),
+        )
+        conn.commit()
+        return rid
+    finally:
+        conn.close()
+
+
+def list_drive_requests(group_event_id: str) -> list[sqlite3.Row]:
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM drive_requests WHERE group_event_id = ? ORDER BY created_at",
+            (group_event_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def get_drive_request(request_id: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute("SELECT * FROM drive_requests WHERE id = ?", (request_id,)).fetchone()
+    finally:
+        conn.close()
+
+
+def delete_drive_request(request_id: str) -> None:
+    conn = _connect()
+    try:
+        conn.execute("DELETE FROM drive_requests WHERE id = ?", (request_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
 # --- Assignments (propose-then-confirm) ---------------------------------
 # One "propose" call persists a fresh generation of assignments (one row per
 # car) + assignment_members (one row per person in that car, carrying the
@@ -857,11 +1264,23 @@ def create_assignment_generation(
     cars: list[dict],
 ) -> int:
     """Persist a fresh generation of proposed cars for (event, leg, date).
-    Each item in `cars` is {"driver_owner": str, "members": [{"owner": str,
-    "seat_role": "driver"|"rider", "pickup_order": int|None}]}. Returns the
-    new generation number."""
+    Each item in `cars` is {"driver_owner": str, "depart_at": str|None,
+    "members": [{"owner": str, "seat_role": "driver"|"rider",
+    "pickup_order": int|None}]} — `depart_at` (optional) is this CAR's own
+    planned departure, which return-leg clusters each set independently.
+    Returns the new generation number."""
     conn = _connect()
     try:
+        # BEGIN IMMEDIATE grabs the write lock before the read below, so the
+        # read-MAX-then-insert-next-generation sequence is atomic across
+        # concurrent solves (e.g. a participant toggle and the periodic
+        # auto-solve landing close together). Without this, two overlapping
+        # calls could both read the same MAX and both insert their own,
+        # DIFFERENT car sets under the SAME generation number — the client
+        # would then see both solves' cars merged into one "generation,"
+        # which reads as mutually contradictory assignments (e.g. two
+        # different people each shown driving the other).
+        conn.execute("BEGIN IMMEDIATE")
         generation = (
             conn.execute(
                 """SELECT MAX(generation) AS g FROM assignments
@@ -874,9 +1293,10 @@ def create_assignment_generation(
             assignment_id = uuid4().hex
             conn.execute(
                 """INSERT INTO assignments
-                   (id, group_event_id, leg, occ_date, generation, driver_owner, created_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (assignment_id, group_event_id, leg, occ_date, generation, car["driver_owner"], now),
+                   (id, group_event_id, leg, occ_date, generation, driver_owner, created_at, depart_at)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                (assignment_id, group_event_id, leg, occ_date, generation, car["driver_owner"], now,
+                 car.get("depart_at")),
             )
             for m in car["members"]:
                 conn.execute(
@@ -886,6 +1306,36 @@ def create_assignment_generation(
                 )
         conn.commit()
         return generation
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def clear_assignments(group_event_id: str, leg: str, occ_date: str | None) -> None:
+    """Delete EVERY generation's rows for (event, leg, date). Used when a
+    re-solve finds no cars at all: an empty generation writes zero rows, so
+    `latest_generation` would keep answering with the previous, now-wrong
+    plan (e.g. a ghost route still shown after its only driver backed out).
+    The honest representation of "no plan" is no rows."""
+    conn = _connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        rows = conn.execute(
+            "SELECT id FROM assignments WHERE group_event_id = ? AND leg = ? AND occ_date IS ?",
+            (group_event_id, leg, occ_date),
+        ).fetchall()
+        for r in rows:
+            conn.execute("DELETE FROM assignment_members WHERE assignment_id = ?", (r["id"],))
+        conn.execute(
+            "DELETE FROM assignments WHERE group_event_id = ? AND leg = ? AND occ_date IS ?",
+            (group_event_id, leg, occ_date),
+        )
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     finally:
         conn.close()
 
@@ -902,6 +1352,24 @@ def get_assignments(group_event_id: str, leg: str, occ_date: str | None, generat
                ORDER BY driver_owner""",
             (group_event_id, leg, occ_date, gen),
         ).fetchall()
+    finally:
+        conn.close()
+
+
+def occurrence_generation_dates(group_event_id: str) -> list[str]:
+    """Every DATE-specific occurrence that has its own persisted assignment
+    generation (occ_date not null). `_auto_solve` re-solves these on any
+    membership change so a dated plan can't go stale (e.g. show the old riders
+    after someone joins) — the series default alone isn't enough once a date has
+    been given its own generation by a propose/skip/switch."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """SELECT DISTINCT occ_date FROM assignments
+               WHERE group_event_id = ? AND occ_date IS NOT NULL""",
+            (group_event_id,),
+        ).fetchall()
+        return [r["occ_date"] for r in rows]
     finally:
         conn.close()
 
@@ -992,17 +1460,36 @@ def exceptions_for_date(group_event_id: str, occ_date: str) -> list[sqlite3.Row]
 
 
 # --- Occurrence availability (per-date "can you drive?") --------------------
-def set_occurrence_availability(group_event_id: str, owner: str, occ_date: str, state: str) -> None:
-    """Record (or change) one family's drive availability for one date.
-    Re-answering replaces the previous answer — the latest word wins."""
+def set_occurrence_availability(
+    group_event_id: str, owner: str, occ_date: str, leg: str, state: str,
+    ride_leg: str | None = None, ride_count: int | None = None, seats_offered: int | None = None,
+    ret_leave_at: str | None = None, out_earliest_leave: str | None = None,
+    seats_offered_ret: int | None = None,
+) -> None:
+    """Record (or change) one family's drive availability for one date, for
+    ONE leg ('outbound' or 'return') — "can you drive there?" and "can you
+    drive back?" are answered independently, so answering one never touches
+    the other's column. `ride_leg`/`ride_count`/`seats_offered` are the day
+    sheet's separate "I am riding" question — display/planning only for now,
+    not yet fed into the solver's seat math. `ret_leave_at` and
+    `out_earliest_leave` are per-date TIME overrides the solver does read."""
+    col = "state" if leg == "outbound" else "state_ret"
     conn = _connect()
     try:
         conn.execute(
-            """INSERT INTO occurrence_availability
-               (group_event_id, owner, occ_date, state, created_at) VALUES (?,?,?,?,?)
+            f"""INSERT INTO occurrence_availability
+               (group_event_id, owner, occ_date, {col}, ride_leg, ride_count, seats_offered,
+                seats_offered_ret, ret_leave_at, out_earliest_leave, created_at)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?)
                ON CONFLICT (group_event_id, owner, occ_date) DO UPDATE SET
-                   state = excluded.state, created_at = excluded.created_at""",
-            (group_event_id, owner, occ_date, state, datetime.now().isoformat()),
+                   {col} = excluded.{col}, ride_leg = excluded.ride_leg,
+                   ride_count = excluded.ride_count, seats_offered = excluded.seats_offered,
+                   seats_offered_ret = excluded.seats_offered_ret,
+                   ret_leave_at = excluded.ret_leave_at,
+                   out_earliest_leave = excluded.out_earliest_leave,
+                   created_at = excluded.created_at""",
+            (group_event_id, owner, occ_date, state, ride_leg, ride_count, seats_offered,
+             seats_offered_ret, ret_leave_at, out_earliest_leave, datetime.now().isoformat()),
         )
         conn.commit()
     finally:
@@ -1058,6 +1545,175 @@ def list_availability(group_event_id: str) -> list[sqlite3.Row]:
         return conn.execute(
             "SELECT * FROM occurrence_availability WHERE group_event_id = ? ORDER BY occ_date, owner",
             (group_event_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+# --- Drive history (the fairness ledger) -------------------------------------
+# One row per leg actually DRIVEN, written when a past occurrence freezes.
+# The solver reads recent counts to prefer drivers who haven't pulled their
+# weight lately — see group_matcher's fairness ordering (phase: multi-car).
+
+def record_drive(
+    group_event_id: str, leg: str, occ_date: str, owner: str, people_carried: int = 0,
+) -> None:
+    """Record that `owner` drove this (event, leg, date) — idempotent, so the
+    freeze path can call it every pass without double-counting."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT OR IGNORE INTO drive_history
+               (group_event_id, leg, occ_date, owner, people_carried, recorded_at)
+               VALUES (?,?,?,?,?,?)""",
+            (group_event_id, leg, occ_date, owner, people_carried, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def drive_counts(owners: list[str], since_date: str, group_event_id: str | None = None) -> dict[str, int]:
+    """How many legs each of `owners` has driven since `since_date` (ISO date,
+    inclusive) — ACROSS ALL EVENTS by default, because fairness is about a
+    family's total load, not just this one event's. Pass `group_event_id` to
+    scope to one event. Owners with no rows come back as 0."""
+    counts = {o: 0 for o in owners}
+    if not owners:
+        return counts
+    placeholders = ",".join("?" for _ in owners)
+    query = (
+        f"SELECT owner, COUNT(*) AS n FROM drive_history "
+        f"WHERE owner IN ({placeholders}) AND occ_date >= ?"  # noqa: S608 — placeholders only
+    )
+    params: list = [*owners, since_date]
+    if group_event_id is not None:
+        query += " AND group_event_id = ?"
+        params.append(group_event_id)
+    query += " GROUP BY owner"
+    conn = _connect()
+    try:
+        for r in conn.execute(query, params).fetchall():
+            counts[r["owner"]] = r["n"]
+    finally:
+        conn.close()
+    return counts
+
+
+# --- Car pins (manual "put me in this car") -----------------------------------
+
+def set_car_pin(
+    group_event_id: str, owner: str, leg: str, occ_date: str | None, target_driver_owner: str,
+) -> None:
+    """Pin `owner` to `target_driver_owner`'s car for a leg (series-wide when
+    occ_date is None). A repeat replaces the old pin for the same scope."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """DELETE FROM car_pins
+               WHERE group_event_id = ? AND owner = ? AND leg = ? AND occ_date IS ?""",
+            (group_event_id, owner, leg, occ_date),
+        )
+        conn.execute(
+            """INSERT INTO car_pins
+               (group_event_id, owner, leg, occ_date, target_driver_owner, created_at)
+               VALUES (?,?,?,?,?,?)""",
+            (group_event_id, owner, leg, occ_date, target_driver_owner, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def clear_car_pin(group_event_id: str, owner: str, leg: str, occ_date: str | None) -> bool:
+    """Back to auto-assignment for that scope. False if nothing was pinned."""
+    conn = _connect()
+    try:
+        cur = conn.execute(
+            """DELETE FROM car_pins
+               WHERE group_event_id = ? AND owner = ? AND leg = ? AND occ_date IS ?""",
+            (group_event_id, owner, leg, occ_date),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def list_car_pins(group_event_id: str) -> list[sqlite3.Row]:
+    """Every pin on this event — shipped with the event payload."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM car_pins WHERE group_event_id = ? ORDER BY created_at",
+            (group_event_id,),
+        ).fetchall()
+    finally:
+        conn.close()
+
+
+def pins_for_leg(group_event_id: str, leg: str, occ_date: str | None) -> dict[str, str]:
+    """owner -> target driver for one leg solve. A DATED pin overrides a
+    series pin for that date; solving the series default sees only series
+    pins."""
+    conn = _connect()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM car_pins
+               WHERE group_event_id = ? AND leg = ? AND (occ_date IS NULL OR occ_date IS ?)""",
+            (group_event_id, leg, occ_date),
+        ).fetchall()
+    finally:
+        conn.close()
+    pins: dict[str, str] = {}
+    for r in rows:  # series pins first, dated pins overwrite
+        if r["occ_date"] is None:
+            pins[r["owner"]] = r["target_driver_owner"]
+    for r in rows:
+        if r["occ_date"] is not None:
+            pins[r["owner"]] = r["target_driver_owner"]
+    return pins
+
+
+# --- Weekly schedule submissions -----------------------------------------------
+
+def mark_weekly_submission(owner: str, group_event_id: str, week_start: str) -> None:
+    """Record that `owner` answered the weekly prompt for this event+week
+    (re-submitting just refreshes the timestamp — plans change)."""
+    conn = _connect()
+    try:
+        conn.execute(
+            """INSERT INTO weekly_submissions (owner, group_event_id, week_start, submitted_at)
+               VALUES (?,?,?,?)
+               ON CONFLICT (owner, group_event_id, week_start) DO UPDATE SET
+                   submitted_at = excluded.submitted_at""",
+            (owner, group_event_id, week_start, datetime.now().isoformat()),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_weekly_submission(owner: str, group_event_id: str, week_start: str) -> sqlite3.Row | None:
+    conn = _connect()
+    try:
+        return conn.execute(
+            """SELECT * FROM weekly_submissions
+               WHERE owner = ? AND group_event_id = ? AND week_start = ?""",
+            (owner, group_event_id, week_start),
+        ).fetchone()
+    finally:
+        conn.close()
+
+
+def list_weekly_submissions(owner: str, week_start: str) -> list[sqlite3.Row]:
+    """Every event `owner` has already answered the prompt for this week —
+    the client prompts for the joined events NOT in this list."""
+    conn = _connect()
+    try:
+        return conn.execute(
+            "SELECT * FROM weekly_submissions WHERE owner = ? AND week_start = ?",
+            (owner, week_start),
         ).fetchall()
     finally:
         conn.close()

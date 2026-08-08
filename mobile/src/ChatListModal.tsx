@@ -88,21 +88,21 @@ const styles = StyleSheet.create({
   handleRow: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8,
   },
-  title: { fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111' },
-  close: { fontSize: 15, color: '#3B6FF0', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  title: { fontSize: 18, fontWeight: '800', color: '#111' },
+  close: { fontSize: 15, color: '#4A90E2', fontWeight: '600' },
   empty: { textAlign: 'center', color: '#94a3b8', marginTop: 32, fontSize: 14 },
   row: {
     flexDirection: 'row', alignItems: 'center', paddingVertical: 12,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9', gap: 12,
   },
-  name: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
+  name: { fontSize: 15, fontWeight: '700', color: '#0f172a' },
   preview: { fontSize: 13, color: '#64748b', marginTop: 2 },
-  previewUnread: { color: '#0f172a', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  previewUnread: { color: '#0f172a', fontWeight: '600' },
   meta: { alignItems: 'flex-end', gap: 4 },
   time: { fontSize: 11, color: '#94a3b8' },
   badge: {
     minWidth: 20, height: 20, borderRadius: 10, backgroundColor: '#ef4444',
     alignItems: 'center', justifyContent: 'center', paddingHorizontal: 6,
   },
-  badgeText: { color: '#fff', fontSize: 12, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  badgeText: { color: '#fff', fontSize: 12, fontWeight: '800' },
 });

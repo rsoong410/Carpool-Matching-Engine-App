@@ -6,10 +6,11 @@
  */
 
 import { useState } from 'react';
-import { ActivityIndicator, Alert, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
+import { ActivityIndicator, Modal, Pressable, ScrollView, Share, StyleSheet, Text, TextInput, View } from 'react-native';
 
+import { ConfirmConfig, ConfirmSheet } from './ConfirmSheet';
 import { Fab } from './Fab';
-import { avatarColor } from './theme';
+import { SUBHEAD, avatarColor } from './theme';
 import { Friend } from './types';
 
 export function FriendsTab({
@@ -33,6 +34,7 @@ export function FriendsTab({
   const [addCode, setAddCode] = useState('');
   const [redeeming, setRedeeming] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [confirm, setConfirm] = useState<ConfirmConfig | null>(null);
 
   async function invite() {
     setInviting(true);
@@ -70,14 +72,14 @@ export function FriendsTab({
   }
 
   function confirmRemove(f: Friend) {
-    Alert.alert(
-      `Remove ${f.username ?? 'this friend'}?`,
-      'You can always add them again with a new code.',
-      [
-        { text: 'Cancel', style: 'cancel' },
-        { text: 'Remove', style: 'destructive', onPress: () => onRemove(f.owner) },
+    setConfirm({
+      title: `Remove ${f.username ?? 'this friend'}?`,
+      message: 'You can always add them again with a new code.',
+      actions: [
+        { label: 'Cancel', kind: 'cancel' },
+        { label: 'Remove', kind: 'destructive', onPress: () => onRemove(f.owner) },
       ],
-    );
+    });
   }
 
   return (
@@ -165,21 +167,25 @@ export function FriendsTab({
           </Pressable>
         </Modal>
       )}
+
+      <ConfirmSheet config={confirm} onClose={() => setConfirm(null)} />
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#f7f8fc', paddingHorizontal: 16, paddingTop: 16 },
-  title: { fontSize: 22, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 12 },
-  inviteBtn: { backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12, alignItems: 'center' },
-  inviteBtnText: { color: '#fff', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  mintedBox: { marginTop: 10, backgroundColor: '#eef2ff', borderRadius: 10, padding: 12, alignItems: 'center' },
-  mintedLabel: { fontSize: 12, color: '#4338ca', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  mintedCode: { fontSize: 22, letterSpacing: 3, color: '#312e81', fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', marginTop: 4 },
+  // Standardized top inset — every tab's title starts at the same height
+  // (matches the weekly planner; 16 sat the title under the status bar).
+  screen: { flex: 1, backgroundColor: '#f7f8fc', paddingHorizontal: 16, paddingTop: 44 },
+  title: { fontSize: 22, fontWeight: '800', color: '#111', marginBottom: 12 },
+  inviteBtn: { backgroundColor: '#e6effc', borderRadius: 14, paddingVertical: 13, alignItems: 'center' },
+  inviteBtnText: { color: '#2F6FD6', fontSize: 15, fontWeight: '700' },
+  mintedBox: { marginTop: 10, backgroundColor: '#eff6ff', borderRadius: 10, padding: 12, alignItems: 'center' },
+  mintedLabel: { fontSize: 12, color: '#2F6FD6', fontWeight: '600' },
+  mintedCode: { fontSize: 22, letterSpacing: 3, color: '#1e3a8a', fontWeight: '800', marginTop: 4 },
   sectionLabel: {
-    fontSize: 12, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
-    textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 20, marginBottom: 8,
+    ...SUBHEAD,
+    marginTop: 20, marginBottom: 8,
   },
   addRow: { flexDirection: 'row', gap: 8 },
   addInput: {
@@ -187,36 +193,36 @@ const styles = StyleSheet.create({
     paddingHorizontal: 12, paddingVertical: 10, fontSize: 15, textTransform: 'uppercase',
   },
   addBtn: { backgroundColor: '#0f172a', borderRadius: 10, paddingHorizontal: 18, justifyContent: 'center' },
-  addBtnText: { color: '#fff', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  addBtnText: { color: '#fff', fontSize: 14, fontWeight: '700' },
   error: { color: '#dc2626', fontSize: 13, marginTop: 8 },
   empty: { textAlign: 'center', color: '#94a3b8', marginTop: 24, fontSize: 14 },
   row: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingVertical: 12,
     borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
   },
-  name: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a', flex: 1 },
-  remove: { fontSize: 13, color: '#dc2626', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  name: { fontSize: 15, fontWeight: '700', color: '#0f172a', flex: 1 },
+  remove: { fontSize: 13, color: '#dc2626', fontWeight: '600' },
   friendCard: {
     flexDirection: 'row', alignItems: 'center', gap: 12,
     backgroundColor: '#fff', borderRadius: 16, padding: 14, marginBottom: 10,
     borderWidth: 1, borderColor: '#e2e8f0',
   },
-  friendName: { flex: 1, fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#0f172a' },
+  friendName: { flex: 1, fontSize: 17, fontWeight: '800', color: '#0f172a' },
   avatarCircle: { width: 44, height: 44, borderRadius: 22, alignItems: 'center', justifyContent: 'center' },
-  avatarInitial: { color: '#fff', fontSize: 18, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800' },
+  avatarInitial: { color: '#fff', fontSize: 18, fontWeight: '800' },
   miniBackdrop: {
     flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center',
   },
   miniCard: { width: '84%', backgroundColor: '#fff', borderRadius: 18, padding: 18 },
-  miniTitle: { fontSize: 17, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111', marginBottom: 10 },
+  miniTitle: { fontSize: 17, fontWeight: '800', color: '#111', marginBottom: 10 },
   miniBody: { fontSize: 14, color: '#475569', lineHeight: 20 },
   miniInput: {
     borderWidth: 1, borderColor: '#e2e8f0', borderRadius: 10,
     paddingHorizontal: 12, paddingVertical: 10, fontSize: 15,
   },
   miniBtn: {
-    backgroundColor: '#3B6FF0', borderRadius: 12, paddingVertical: 12,
+    backgroundColor: '#4A90E2', borderRadius: 12, paddingVertical: 12,
     alignItems: 'center', marginTop: 12,
   },
-  miniBtnText: { color: '#fff', fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  miniBtnText: { color: '#fff', fontSize: 15, fontWeight: '700' },
 });

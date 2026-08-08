@@ -1,25 +1,21 @@
 """
-Automated checks for the greedy matcher.
+Automated checks for the shared feasibility math (`app.matcher`) — the
+interval-intersection check and timeline builder reused by both leg models
+in `app.group_matcher` (the actual driver-assignment policy; see
+test_group_matcher.py for its own tests).
 
-These assert the EXACT behavior we verified by hand, so any future change to the
-matcher (or to the router behind it) that breaks them fails loudly in one
-command:
-
-    python -m pytest
-
-Each test builds its own tiny world so the scenario is obvious from the test.
+    python -m pytest tests/test_matcher.py
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 
-import pytest
-
-from app.matcher import days_overlap, feasible_schedule, match
+from app.matcher import feasible_dropoff_schedule, feasible_schedule
 from app.models import Location, Role, TimeWindow, Trip
 from app.routing import HaversineRouter
-from scripts.sample_data import SAMPLE_TRIPS
+
+SCHOOL = Location(lat=37.7849, lng=-122.4094, label="School")
 
 
 # --- helpers ---------------------------------------------------------------
@@ -29,9 +25,6 @@ def _t(h: int, m: int) -> datetime:
 
 def _w(h1: int, m1: int, h2: int, m2: int) -> TimeWindow:
     return TimeWindow(earliest=_t(h1, m1), latest=_t(h2, m2))
-
-
-SCHOOL = Location(lat=37.7849, lng=-122.4094, label="School")
 
 
 def _driver(id: str, lat: float, lng: float, seats: int) -> Trip:
@@ -50,84 +43,7 @@ def _rider(id: str, lat: float, lng: float, seats: int = 1) -> Trip:
     )
 
 
-# --- tests -----------------------------------------------------------------
-def test_sample_data_exact_assignment():
-    """The 5 fixture trips produce the known-good result."""
-    res = match(HaversineRouter(), SAMPLE_TRIPS)
-
-    # Two carpools, in driver input order.
-    assert [cp.driver.id for cp in res.carpools] == ["d1", "d2"]
-    assert [r.id for cp in res.carpools for r in cp.riders] == ["r1", "r2"]
-
-    # The soccer-bound rider can't match the school drivers.
-    assert [r.id for r in res.unmatched] == ["r3"]
-
-    # Detours are small on-the-way values (riders are roughly en route).
-    d1, d2 = res.carpools
-    assert d1.total_detour_minutes < 2.0
-    assert d2.total_detour_minutes < 2.0
-
-
-def test_multiple_riders_share_one_car_in_order():
-    """A roomy driver picks up two on-the-way riders in geographic order."""
-    driver = _driver("D", 37.7600, -122.4300, seats=3)
-    a = _rider("A", 37.7680, -122.4230)
-    b = _rider("B", 37.7740, -122.4160)
-
-    res = match(HaversineRouter(), [driver, a, b])
-
-    assert len(res.carpools) == 1
-    cp = res.carpools[0]
-    assert [r.id for r in cp.riders] == ["A", "B"]  # cheapest-insertion order
-    assert res.unmatched == []
-    assert cp.seats_remaining == 1  # 3 seats, 2 used
-
-
-def test_carpool_has_a_consistent_per_stop_timeline():
-    """Each carpool reports depart -> pickup(s) -> arrive with rising times."""
-    driver = _driver("D", 37.7600, -122.4300, seats=3)
-    a = _rider("A", 37.7680, -122.4230)
-    b = _rider("B", 37.7740, -122.4160)
-
-    res = match(HaversineRouter(), [driver, a, b])
-    cp = res.carpools[0]
-
-    kinds = [s.kind for s in cp.timeline]
-    assert kinds == ["depart", "pickup", "pickup", "arrive"]
-
-    # Times never go backwards.
-    times = [s.time for s in cp.timeline]
-    assert times == sorted(times)
-
-    # The last stop is the destination ETA.
-    assert cp.timeline[-1].time == cp.estimated_arrival
-
-
-def test_seat_exhaustion_leaves_a_rider_unmatched():
-    """A 1-seat car can carry only one of two competing riders; honest leftover."""
-    driver = _driver("D", 37.7600, -122.4300, seats=1)
-    a = _rider("A", 37.7680, -122.4230)
-    b = _rider("B", 37.7740, -122.4160)
-
-    res = match(HaversineRouter(), [driver, a, b])
-
-    assert sum(len(cp.riders) for cp in res.carpools) == 1
-    assert len(res.unmatched) == 1
-
-
-def test_wrong_destination_is_filtered_without_match():
-    """A rider headed somewhere else is never carried."""
-    driver = _driver("D", 37.7600, -122.4300, seats=3)
-    elsewhere = Location(lat=37.8044, lng=-122.2712, label="Soccer")
-    far = _rider("F", 37.8000, -122.2800)
-    far = far.model_copy(update={"destination": elsewhere})
-
-    res = match(HaversineRouter(), [driver, far])
-
-    assert res.carpools == []
-    assert [r.id for r in res.unmatched] == ["F"]
-
-
+# --- feasibility (pickup mode) ----------------------------------------------
 def test_infeasible_when_window_too_tight():
     """If arriving on time is impossible, feasibility returns None (no match)."""
     driver = _driver("D", 37.7600, -122.4300, seats=3)
@@ -140,39 +56,16 @@ def test_infeasible_when_window_too_tight():
     )
     assert feasible_schedule(HaversineRouter(), driver, [rider]) is None
 
-    res = match(HaversineRouter(), [driver, rider])
-    assert [r.id for r in res.unmatched] == ["X"]
 
+def test_feasible_schedule_reports_detour_and_arrival():
+    driver = _driver("D", 37.7600, -122.4300, seats=3)
+    a = _rider("A", 37.7680, -122.4230)
+    b = _rider("B", 37.7740, -122.4160)
 
-# --- recurrence-aware day overlap -------------------------------------------
-# Fixture trips all date to 2026-06-23, a Tuesday -> weekday 2 in the app's
-# 0=Sun..6=Sat convention (matches the day-of-week picker / DAY_NAMES).
-TUESDAY = 2
-
-
-def test_days_overlap_recurring_pairs_sharing_a_day():
-    driver = _driver("D", 37.76, -122.43, seats=3)
-    rider = _rider("R", 37.77, -122.42)
-    assert days_overlap([1, 3, 5], driver, [3, 6], rider) is True  # both on Wed (3)
-
-
-def test_days_overlap_recurring_pairs_with_no_shared_day():
-    driver = _driver("D", 37.76, -122.43, seats=3)
-    rider = _rider("R", 37.77, -122.42)
-    assert days_overlap([1, 3, 5], driver, [0, 6], rider) is False  # weekday vs weekend
-
-
-def test_days_overlap_one_time_event_pinned_to_its_own_weekday():
-    driver = _driver("D", 37.76, -122.43, seats=3)  # one-time, dated 2026-06-23 (Tue)
-    rider = _rider("R", 37.77, -122.42)
-    assert days_overlap([], driver, [TUESDAY, 5], rider) is True
-    assert days_overlap([], driver, [0, 1], rider) is False  # Sun/Mon only -> no Tue
-
-
-def test_days_overlap_two_one_time_events_same_fixture_date():
-    driver = _driver("D", 37.76, -122.43, seats=3)
-    rider = _rider("R", 37.77, -122.42)
-    assert days_overlap([], driver, [], rider) is True  # both fall on the same Tuesday
+    sched = feasible_schedule(HaversineRouter(), driver, [a, b])
+    assert sched is not None
+    assert sched.detour_minutes >= 0
+    assert sched.arrival_if_earliest >= sched.earliest_departure
 
 
 # --- dropoff mode (return legs: shared boarding point, per-rider homes) -----
@@ -193,7 +86,6 @@ def test_dropoff_two_different_homes_share_one_car():
     (the classic model's same-destination filter made this impossible)."""
     from app.matcher import (
         build_dropoff_timeline,
-        feasible_dropoff_schedule,
         passes_cheap_filters_dropoff,
     )
     driver = _home_trip("D", 37.7600, -122.4300, (16, 30), seats=3, role=Role.DRIVER)
@@ -218,7 +110,6 @@ def test_dropoff_two_different_homes_share_one_car():
 def test_dropoff_riders_own_deadline_binds_at_their_stop():
     """A rider whose home deadline can't be met AT THEIR DROP STOP makes the
     order infeasible — their window binds at their own offset, not the end."""
-    from app.matcher import feasible_dropoff_schedule
     driver = _home_trip("D", 37.7600, -122.4300, (17, 0), seats=3, role=Role.DRIVER)
     # Rider whose home is a real drive away but who must be home by 15:01 —
     # even leaving at the earliest boarding instant can't make it.

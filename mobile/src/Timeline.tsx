@@ -9,27 +9,37 @@
 
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 
-import { carpoolColor, hhmmRange, ICON_DEST, ICON_DRIVER, ICON_RIDER } from './theme';
+import { hhmmRange, ICON_DEST, ICON_DRIVER, ICON_RIDER } from './theme';
 import { StopTime } from './types';
 
-const YOU_COLOR = carpoolColor(0);
+// Times are quiet light-gray by default; only the stops that concern YOU
+// (your pickup / drop-off / home) are highlighted in blue — so the itinerary
+// isn't a wall of blue and your part stands out.
+const DEFAULT_TIME_COLOR = '#94a3b8';
 
-const stopIcon = (k: StopTime['kind']) =>
-  k === 'depart' ? ICON_DRIVER : k === 'pickup' || k === 'dropoff' ? ICON_RIDER : ICON_DEST;
+const stopIcon = (k: StopTime['kind'], destEmoji: string) =>
+  k === 'depart' ? ICON_DRIVER : k === 'pickup' || k === 'dropoff' ? ICON_RIDER : destEmoji;
 
 export function Timeline({
   timeline,
-  color = YOU_COLOR,
+  color = DEFAULT_TIME_COLOR,
   reorder,
+  highlightStop,
+  destEmoji = ICON_DEST,
 }: {
   timeline: StopTime[];
   color?: string;
+  // The event's chosen icon for the "arrive" stop — the 🏁 flag by default.
+  destEmoji?: string;
   // When set, an up/down arrow pair renders next to each "pickup" stop, so a
   // driver can reorder pickups right on the itinerary instead of a separate
   // list. Pickup stops are assumed to appear in the same order as the order
   // array that produced this timeline, so `pickupIndex` (0-based, counting
   // only pickup stops) can be handed straight back to the caller's reorder.
   reorder?: { count: number; onMove: (pickupIndex: number, dir: -1 | 1) => void };
+  // Given a stop's label, return true to emphasize that row — used to make
+  // the viewer's OWN stop (their pickup / drop-off) stand out.
+  highlightStop?: (label: string) => boolean;
 }) {
   let pickupIndex = -1;
   return (
@@ -38,11 +48,12 @@ export function Timeline({
         const isPickup = s.kind === 'pickup';
         if (isPickup) pickupIndex += 1;
         const myPickupIndex = pickupIndex;
+        const mine = highlightStop?.(s.label) ?? false;
         return (
-          <View key={i} style={styles.timelineRow}>
-            <Text style={[styles.timeCol, { color }]}>{hhmmRange(s.time, s.time_latest)}</Text>
-            <Text style={styles.stopCol}>
-              {stopIcon(s.kind)} {s.label}
+          <View key={i} style={[styles.timelineRow, mine && styles.timelineRowMine]}>
+            <Text style={[styles.timeCol, { color: mine ? '#2F6FD6' : color }]}>{hhmmRange(s.time, s.time_latest)}</Text>
+            <Text style={[styles.stopCol, mine && styles.stopColMine]}>
+              {stopIcon(s.kind, destEmoji)} {s.label}
             </Text>
             {reorder && isPickup && (
               <View style={{ flexDirection: 'row', gap: 10 }}>
@@ -67,7 +78,9 @@ export function Timeline({
 
 const styles = StyleSheet.create({
   timelineRow: { flexDirection: 'row', alignItems: 'center', marginTop: 4 },
-  timeCol: { width: 128, fontSize: 13, fontFamily: 'Nunito_700Bold', fontWeight: '700', fontVariant: ['tabular-nums'] },
+  timelineRowMine: { backgroundColor: '#eaf2fe', borderRadius: 10, paddingVertical: 2 },
+  timeCol: { width: 128, fontSize: 13, fontWeight: '700', fontVariant: ['tabular-nums'] },
   stopCol: { flex: 1, fontSize: 14, color: '#222' },
+  stopColMine: { color: '#2F6FD6', fontWeight: '800' },
   arrow: { fontSize: 15, color: '#0f172a', paddingHorizontal: 2 },
 });

@@ -1,7 +1,9 @@
 /**
- * Account profile editor — a full-screen page (not a bottom sheet), with two
- * tabs: "Profile" (name, age, contact, home — what every rider needs) and
- * "Driver" (license, car details — only relevant if you drive).
+ * Account settings — a full-screen page organized Life360-style: grouped
+ * white section cards ("Personal information", "Contact", "Home", "Account")
+ * of label-left / value-right rows, under quiet section headings — not a
+ * wall of stacked text boxes. Tabs: Profile / Driver (only if you drive) /
+ * Preferences.
  *
  * The home saved here prefills the add-event form and follows the account across
  * devices. Name/contact details are shown to people you carpool with so they can
@@ -9,10 +11,9 @@
  */
 
 import * as ImagePicker from 'expo-image-picker';
-import { useEffect, useState } from 'react';
+import { ReactNode, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
-  Alert,
   Image,
   Modal,
   Pressable,
@@ -25,9 +26,24 @@ import {
 } from 'react-native';
 
 import { geocode, GeocodeResult, getProfile, updateProfile } from './api';
+import { ConfirmConfig, ConfirmSheet } from './ConfirmSheet';
+import { SUBHEAD_SM } from './theme';
 import { Profile } from './types';
 
 type Tab = 'profile' | 'driver' | 'preferences';
+
+/** One settings row inside a section card: label on the left, the input (or
+ * value) on the right, hairline-separated from the next row. */
+function FieldRow({ label, invalid = false, last = false, children }: {
+  label: string; invalid?: boolean; last?: boolean; children: ReactNode;
+}) {
+  return (
+    <View style={[styles.fieldRow, !last && styles.rowDivider]}>
+      <Text style={[styles.fieldLabel, invalid && styles.fieldLabelInvalid]}>{label}</Text>
+      {children}
+    </View>
+  );
+}
 
 // Preset avatar choices shown on the one-time picker (and re-openable later
 // via "Change") — a real uploaded photo always takes priority over these
@@ -41,6 +57,7 @@ export function ProfileScreen({
   onClose,
   onSaved,
   onDeleteAccount,
+  onLogout = null,
 }: {
   owner: string;
   username: string;
@@ -52,8 +69,12 @@ export function ProfileScreen({
   // Permanently delete the account (and all its events) — already confirmed
   // by the time this is called; the caller handles logging out afterward.
   onDeleteAccount: () => Promise<void>;
+  // Sign out of this device (settings is the only place it lives now that
+  // the home screen header is a floating map bar).
+  onLogout?: (() => void) | null;
 }) {
   const [tab, setTab] = useState<Tab>('profile');
+  const [confirm, setConfirm] = useState<ConfirmConfig | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -316,34 +337,36 @@ export function ProfileScreen({
 
   function tryClose() {
     if (mustFillPhone) {
-      Alert.alert('Phone number required', 'Add a phone number so co-riders/drivers can reach you, then save to continue.');
+      setConfirm({
+        title: 'Phone number required',
+        message: 'Add a phone number so co-riders/drivers can reach you, then save to continue.',
+        actions: [{ label: 'Got it', kind: 'primary' }],
+      });
       return;
     }
     onClose();
   }
 
   function confirmDeleteAccount() {
-    Alert.alert(
-      'Delete your account?',
-      'This permanently deletes your account and every event you’ve posted. This cannot be undone.',
-      [
-        { text: 'Cancel', style: 'cancel' },
+    setConfirm({
+      title: 'Delete your account?',
+      message: 'This permanently deletes your account and every event you’ve posted. This cannot be undone.',
+      actions: [
+        { label: 'Cancel', kind: 'cancel' },
         {
-          text: 'Delete account',
-          style: 'destructive',
-          onPress: () => {
-            Alert.alert(
-              'Are you absolutely sure?',
-              `Last chance — "${username}" and all of its data will be gone for good.`,
-              [
-                { text: 'Keep my account', style: 'cancel' },
-                { text: 'Yes, delete it', style: 'destructive', onPress: () => { onDeleteAccount(); } },
-              ],
-            );
-          },
+          label: 'Delete account',
+          kind: 'destructive',
+          onPress: () => setConfirm({
+            title: 'Are you absolutely sure?',
+            message: `Last chance — "${username}" and all of its data will be gone for good.`,
+            actions: [
+              { label: 'Keep my account', kind: 'cancel' },
+              { label: 'Yes, delete it', kind: 'destructive', onPress: () => onDeleteAccount() },
+            ],
+          }),
         },
       ],
-    );
+    });
   }
 
   if (!loading && showRolePicker) {
@@ -488,63 +511,89 @@ export function ProfileScreen({
                     </Pressable>
                   </View>
 
-                  <Text style={styles.label}>First name</Text>
-                  <TextInput style={[styles.input, missingFields.has('firstName') && styles.fieldInvalid]}
-                    value={firstName} onChangeText={setFirstName} placeholder="Jordan" autoCapitalize="words" />
+                  <Text style={styles.sectionLabel}>Personal information</Text>
+                  <View style={styles.sectionCard}>
+                    <FieldRow label="First name" invalid={missingFields.has('firstName')}>
+                      <TextInput style={styles.fieldInput} value={firstName} onChangeText={setFirstName}
+                        placeholder="Jordan" placeholderTextColor="#94a3b8" autoCapitalize="words" />
+                    </FieldRow>
+                    <FieldRow label="Last name" invalid={missingFields.has('lastName')}>
+                      <TextInput style={styles.fieldInput} value={lastName} onChangeText={setLastName}
+                        placeholder="Lee" placeholderTextColor="#94a3b8" autoCapitalize="words" />
+                    </FieldRow>
+                    <FieldRow label="Age" invalid={missingFields.has('age')} last>
+                      <TextInput style={styles.fieldInput} value={age} onChangeText={setAge}
+                        placeholder="41" placeholderTextColor="#94a3b8" keyboardType="number-pad" />
+                    </FieldRow>
+                  </View>
 
-                  <Text style={styles.label}>Last name</Text>
-                  <TextInput style={[styles.input, missingFields.has('lastName') && styles.fieldInvalid]}
-                    value={lastName} onChangeText={setLastName} placeholder="Lee" autoCapitalize="words" />
+                  <Text style={styles.sectionLabel}>Contact</Text>
+                  <View style={styles.sectionCard}>
+                    <FieldRow label={required ? 'Phone *' : 'Phone'} invalid={missingFields.has('phone')}>
+                      <TextInput style={styles.fieldInput} value={phone} onChangeText={setPhone}
+                        placeholder="555-0100" placeholderTextColor="#94a3b8" keyboardType="phone-pad" />
+                    </FieldRow>
+                    <FieldRow label="Email" invalid={missingFields.has('email')} last>
+                      <TextInput style={styles.fieldInput} value={email} onChangeText={setEmail}
+                        placeholder="you@example.com" placeholderTextColor="#94a3b8"
+                        autoCapitalize="none" keyboardType="email-address" />
+                    </FieldRow>
+                  </View>
 
-                  <Text style={styles.label}>Age</Text>
-                  <TextInput style={[styles.input, missingFields.has('age') && styles.fieldInvalid]}
-                    value={age} onChangeText={setAge} placeholder="e.g. 41" keyboardType="number-pad" />
+                  <Text style={styles.sectionLabel}>Home</Text>
+                  <View style={styles.sectionCard}>
+                    {home && !editingHome ? (
+                      <Pressable onPress={() => setEditingHome(true)} style={[styles.fieldRow, styles.rowDivider]}>
+                        <Text style={styles.fieldLabel}>Address</Text>
+                        <Text style={styles.fieldValue} numberOfLines={1}>{home.label}</Text>
+                        <Text style={styles.fieldChevron}>›</Text>
+                      </Pressable>
+                    ) : (
+                      <View style={[styles.rowDivider, { paddingVertical: 10 }]}>
+                        <TextInput
+                          style={[styles.searchInput, missingFields.has('home') && styles.searchInvalid]}
+                          value={homeQuery} onChangeText={setHomeQuery}
+                          placeholder="Search your home address…" placeholderTextColor="#94a3b8" />
+                        {homeResults.map((r, i) => (
+                          <Pressable key={`hp${i}`} onPress={() => pickHome(r)} style={styles.geoRow}>
+                            <Text style={styles.geoText} numberOfLines={1}>📍 {r.label}</Text>
+                          </Pressable>
+                        ))}
+                      </View>
+                    )}
+                    <FieldRow label="Neighborhood" last>
+                      <TextInput style={styles.fieldInput} value={neighborhood} onChangeText={setNeighborhood}
+                        placeholder="Optional" placeholderTextColor="#94a3b8" autoCapitalize="words" />
+                    </FieldRow>
+                  </View>
 
-                  <Text style={styles.label}>Phone{required ? ' (required)' : ''}</Text>
-                  <TextInput style={[styles.input, missingFields.has('phone') && styles.fieldInvalid]}
-                    value={phone} onChangeText={setPhone} placeholder="555-0100" keyboardType="phone-pad" />
+                  <Text style={styles.sectionLabel}>About you</Text>
+                  <View style={styles.sectionCard}>
+                    <TextInput
+                      style={[styles.bioInput, missingFields.has('bio') && styles.bioInvalid]}
+                      value={bio} onChangeText={setBio}
+                      placeholder="A line or two about you — shown to people you carpool with."
+                      placeholderTextColor="#94a3b8"
+                      multiline numberOfLines={3}
+                    />
+                  </View>
 
-                  <Text style={styles.label}>Email</Text>
-                  <TextInput style={[styles.input, missingFields.has('email') && styles.fieldInvalid]}
-                    value={email} onChangeText={setEmail} placeholder="you@example.com" autoCapitalize="none" keyboardType="email-address" />
-
-                  <Text style={styles.label}>🏠 Home address</Text>
-                  {home && !editingHome ? (
-                    <Pressable onPress={() => setEditingHome(true)} style={styles.addressConfirmed}>
-                      <Text style={styles.addressConfirmedText} numberOfLines={1}>🏠 {home.label}</Text>
-                      <Text style={styles.addressEditHint}>Tap to edit</Text>
+                  <Text style={styles.sectionLabel}>Account</Text>
+                  <View style={styles.sectionCard}>
+                    {onLogout && (
+                      <Pressable onPress={onLogout} style={[styles.accountRow, styles.rowDivider]}>
+                        <Text style={styles.accountRowText}>Log out</Text>
+                        <Text style={styles.accountRowMeta}>{username}</Text>
+                      </Pressable>
+                    )}
+                    {/* Always available, even before the profile is complete —
+                        someone stuck on a half-filled mandatory setup screen
+                        (e.g. wrong account, changed their mind) shouldn't be
+                        trapped with no way out except finishing the form. */}
+                    <Pressable onPress={confirmDeleteAccount} style={styles.accountRow}>
+                      <Text style={styles.accountRowDanger}>Delete my account</Text>
                     </Pressable>
-                  ) : (
-                    <>
-                      <TextInput style={[styles.input, missingFields.has('home') && styles.fieldInvalid]}
-                        value={homeQuery} onChangeText={setHomeQuery} placeholder="Search your home address…" />
-                      {homeResults.map((r, i) => (
-                        <Pressable key={`hp${i}`} onPress={() => pickHome(r)} style={styles.geoRow}>
-                          <Text style={styles.geoText} numberOfLines={1}>📍 {r.label}</Text>
-                        </Pressable>
-                      ))}
-                    </>
-                  )}
-
-                  <Text style={styles.label}>Neighborhood (optional)</Text>
-                  <TextInput style={styles.input} value={neighborhood} onChangeText={setNeighborhood}
-                    placeholder="e.g. Noe Valley" autoCapitalize="words" />
-
-                  <Text style={styles.label}>Bio</Text>
-                  <TextInput
-                    style={[styles.input, styles.bioInput, missingFields.has('bio') && styles.fieldInvalid]}
-                    value={bio} onChangeText={setBio}
-                    placeholder="A line or two about you — shown to people you carpool with."
-                    multiline numberOfLines={3}
-                  />
-
-                  {/* Always available, even before the profile is complete —
-                      someone stuck on a half-filled mandatory setup screen
-                      (e.g. wrong account, changed their mind) shouldn't be
-                      trapped with no way out except finishing the form. */}
-                  <Pressable onPress={confirmDeleteAccount} style={styles.dangerBtn}>
-                    <Text style={styles.dangerBtnText}>Delete my account</Text>
-                  </Pressable>
+                  </View>
                 </>
               ) : tab === 'driver' ? (
                 <>
@@ -552,42 +601,50 @@ export function ProfileScreen({
                     Required since you're set up as a driver — shown to riders deciding whether to ask you.
                   </Text>
 
-                  <Text style={styles.label}>Driver's license</Text>
-                  <TextInput style={[styles.input, missingFields.has('license') && styles.fieldInvalid]}
-                    value={license} onChangeText={setLicense}
-                    placeholder="License #" autoCapitalize="characters" />
-
-                  <Text style={[styles.label, { marginTop: 18 }]}>Car</Text>
-                  <View style={styles.carRow}>
-                    <TextInput style={[styles.input, styles.carInput, missingFields.has('carMake') && styles.fieldInvalid]}
-                      value={carMake} onChangeText={setCarMake}
-                      placeholder="Make (Honda)" autoCapitalize="words" />
-                    <TextInput style={[styles.input, styles.carInput, missingFields.has('carModel') && styles.fieldInvalid]}
-                      value={carModel} onChangeText={setCarModel}
-                      placeholder="Model (Civic)" autoCapitalize="words" />
+                  <Text style={styles.sectionLabel}>License</Text>
+                  <View style={styles.sectionCard}>
+                    <FieldRow label="License #" invalid={missingFields.has('license')} last>
+                      <TextInput style={styles.fieldInput} value={license} onChangeText={setLicense}
+                        placeholder="ABC1234" placeholderTextColor="#94a3b8" autoCapitalize="characters" />
+                    </FieldRow>
                   </View>
-                  <View style={[styles.carRow, { marginTop: 8 }]}>
-                    <TextInput style={[styles.input, styles.carInput, missingFields.has('carColor') && styles.fieldInvalid]}
-                      value={carColor} onChangeText={setCarColor}
-                      placeholder="Color (Blue)" autoCapitalize="words" />
-                    <TextInput style={[styles.input, styles.carInput, missingFields.has('carPlate') && styles.fieldInvalid]}
-                      value={carPlate} onChangeText={setCarPlate}
-                      placeholder="Plate #" autoCapitalize="characters" />
+
+                  <Text style={styles.sectionLabel}>Car</Text>
+                  <View style={styles.sectionCard}>
+                    <FieldRow label="Make" invalid={missingFields.has('carMake')}>
+                      <TextInput style={styles.fieldInput} value={carMake} onChangeText={setCarMake}
+                        placeholder="Honda" placeholderTextColor="#94a3b8" autoCapitalize="words" />
+                    </FieldRow>
+                    <FieldRow label="Model" invalid={missingFields.has('carModel')}>
+                      <TextInput style={styles.fieldInput} value={carModel} onChangeText={setCarModel}
+                        placeholder="Civic" placeholderTextColor="#94a3b8" autoCapitalize="words" />
+                    </FieldRow>
+                    <FieldRow label="Color" invalid={missingFields.has('carColor')}>
+                      <TextInput style={styles.fieldInput} value={carColor} onChangeText={setCarColor}
+                        placeholder="Blue" placeholderTextColor="#94a3b8" autoCapitalize="words" />
+                    </FieldRow>
+                    <FieldRow label="Plate" invalid={missingFields.has('carPlate')} last>
+                      <TextInput style={styles.fieldInput} value={carPlate} onChangeText={setCarPlate}
+                        placeholder="ABC-1234" placeholderTextColor="#94a3b8" autoCapitalize="characters" />
+                    </FieldRow>
                   </View>
                 </>
               ) : (
                 <>
                   <Text style={styles.hint}>Settings that change how the app behaves for you.</Text>
 
-                  <View style={styles.prefRow}>
-                    <View style={{ flex: 1, marginRight: 12 }}>
-                      <Text style={styles.prefLabel}>Auto-accept invite code redemptions</Text>
-                      <Text style={styles.prefSub}>
-                        When someone redeems your invite code, confirm them as a rider right away — no
-                        separate accept step. Turn off to review each one first, like a normal ride request.
-                      </Text>
+                  <Text style={styles.sectionLabel}>Invites</Text>
+                  <View style={styles.sectionCard}>
+                    <View style={styles.prefRow}>
+                      <View style={{ flex: 1, marginRight: 12 }}>
+                        <Text style={styles.prefLabel}>Auto-accept invite code redemptions</Text>
+                        <Text style={styles.prefSub}>
+                          When someone redeems your invite code, confirm them as a rider right away — no
+                          separate accept step. Turn off to review each one first, like a normal ride request.
+                        </Text>
+                      </View>
+                      <Switch value={autoAcceptInvites} onValueChange={toggleAutoAcceptInvites} disabled={savingPref} />
                     </View>
-                    <Switch value={autoAcceptInvites} onValueChange={toggleAutoAcceptInvites} disabled={savingPref} />
                   </View>
                 </>
               )}
@@ -607,43 +664,46 @@ export function ProfileScreen({
           </>
         )}
       </View>
+      <ConfirmSheet config={confirm} onClose={() => setConfirm(null)} />
     </Modal>
   );
 }
 
 const styles = StyleSheet.create({
-  screen: { flex: 1, backgroundColor: '#fff', paddingHorizontal: 20, paddingTop: 56, paddingBottom: 16 },
+  // Light-gray screen so the grouped white section cards read as cards
+  // (Life360's settings pattern); standardized 44 top inset.
+  screen: { flex: 1, backgroundColor: '#f7f8fc', paddingHorizontal: 16, paddingTop: 44, paddingBottom: 16 },
   handleRow: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12,
   },
-  title: { fontSize: 20, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#111' },
+  title: { fontSize: 20, fontWeight: '800', color: '#111' },
   closeBtn: {
     width: 32, height: 32, borderRadius: 16, alignItems: 'center', justifyContent: 'center',
     backgroundColor: '#f1f5f9',
   },
-  closeIcon: { fontSize: 16, color: '#475569', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  closeIcon: { fontSize: 16, color: '#475569', fontWeight: '700' },
   tabRow: {
-    flexDirection: 'row', backgroundColor: '#f1f5f9', borderRadius: 10, padding: 4, marginBottom: 14, gap: 4,
+    flexDirection: 'row', backgroundColor: '#e9edf4', borderRadius: 12, padding: 4, marginBottom: 14, gap: 4,
   },
   tab: { flex: 1, paddingVertical: 9, borderRadius: 8, alignItems: 'center' },
   tabActive: { backgroundColor: '#fff', shadowColor: '#000', shadowOpacity: 0.08, shadowRadius: 3, elevation: 1 },
-  tabText: { fontSize: 14, fontFamily: 'Nunito_600SemiBold', fontWeight: '600', color: '#64748b' },
+  tabText: { fontSize: 14, fontWeight: '600', color: '#64748b' },
   tabTextActive: { color: '#111' },
   hint: { fontSize: 13, color: '#64748b', marginBottom: 6 },
   rolePickerCenter: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   centerText: { textAlign: 'center' },
   roleRow: { flexDirection: 'row', gap: 20, marginTop: 24, marginBottom: 28 },
   roleCircle: {
-    width: 120, height: 120, borderRadius: 18, borderWidth: 2, borderColor: '#d1d5db',
+    width: 120, height: 120, borderRadius: 18, borderWidth: 2, borderColor: '#cbd5e1',
     backgroundColor: '#f9fafb', alignItems: 'center', justifyContent: 'center', gap: 8,
   },
-  roleCircleOn: { borderColor: '#16a34a', backgroundColor: '#f0fdf4' },
+  roleCircleOn: { borderColor: '#4A90E2', backgroundColor: '#eff6ff' },
   roleCircleIcon: { fontSize: 36 },
-  roleCircleLabel: { fontSize: 15, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#475569' },
-  roleCircleLabelOn: { color: '#15803d' },
+  roleCircleLabel: { fontSize: 15, fontWeight: '700', color: '#475569' },
+  roleCircleLabelOn: { color: '#2F6FD6' },
   roleCircleCheck: {
-    position: 'absolute', top: 8, right: 10, fontSize: 16, color: '#16a34a',
-    fontFamily: 'Nunito_800ExtraBold', fontWeight: '800',
+    position: 'absolute', top: 8, right: 10, fontSize: 16, color: '#4A90E2',
+    fontWeight: '800',
   },
   continueBtn: { width: 200, alignSelf: 'center' },
   avatarPreviewCircle: {
@@ -656,58 +716,66 @@ const styles = StyleSheet.create({
     flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 12, marginBottom: 20, maxWidth: 260,
   },
   avatarOption: {
-    width: 60, height: 60, borderRadius: 16, borderWidth: 2, borderColor: '#d1d5db',
+    width: 60, height: 60, borderRadius: 16, borderWidth: 2, borderColor: '#cbd5e1',
     backgroundColor: '#f9fafb', alignItems: 'center', justifyContent: 'center',
   },
-  avatarOptionOn: { borderColor: '#3B6FF0', backgroundColor: '#eef2ff' },
+  avatarOptionOn: { borderColor: '#4A90E2', backgroundColor: '#eff6ff' },
   avatarOptionEmoji: { fontSize: 28 },
   roleSummary: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-    backgroundColor: '#f1f5f9', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 10, marginBottom: 12,
+    backgroundColor: '#fff', borderWidth: 1, borderColor: '#e2e8f0',
+    borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, marginBottom: 12,
   },
-  roleSummaryText: { fontSize: 13, color: '#334155', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
-  roleSummaryEdit: { fontSize: 13, color: '#3B6FF0', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  label: { fontSize: 13, fontFamily: 'Nunito_600SemiBold', fontWeight: '600', color: '#475569', marginTop: 14, marginBottom: 6 },
-  input: {
-    borderWidth: 1, borderColor: '#d1d5db', borderRadius: 10, paddingHorizontal: 12,
-    paddingVertical: 11, fontSize: 15, color: '#111',
+  roleSummaryText: { fontSize: 13, color: '#334155', fontWeight: '600' },
+  roleSummaryEdit: { fontSize: 13, color: '#4A90E2', fontWeight: '700' },
+  // Grouped section cards (Life360 settings): a quiet heading, then a white
+  // card of hairline-separated label-left / input-right rows.
+  sectionLabel: { ...SUBHEAD_SM, marginTop: 18, marginBottom: 8 },
+  sectionCard: {
+    backgroundColor: '#fff', borderRadius: 18, paddingHorizontal: 14,
+    borderWidth: 1, borderColor: '#e2e8f0',
   },
-  fieldInvalid: { borderColor: '#dc2626', borderWidth: 1.5 },
-  bioInput: { minHeight: 72, textAlignVertical: 'top' },
+  fieldRow: { flexDirection: 'row', alignItems: 'center', minHeight: 48, gap: 12 },
+  rowDivider: { borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
+  fieldLabel: { width: 100, fontSize: 14, fontWeight: '600', color: '#475569' },
+  fieldLabelInvalid: { color: '#dc2626' },
+  fieldInput: { flex: 1, fontSize: 15, color: '#0f172a', textAlign: 'right', paddingVertical: 12 },
+  fieldValue: { flex: 1, fontSize: 15, color: '#0f172a', fontWeight: '600', textAlign: 'right' },
+  fieldChevron: { fontSize: 18, color: '#94a3b8', fontWeight: '700' },
+  searchInput: {
+    borderWidth: 1, borderColor: '#e2e8f0', backgroundColor: '#f8fafc', borderRadius: 12,
+    paddingHorizontal: 12, paddingVertical: 10, fontSize: 15, color: '#0f172a',
+  },
+  searchInvalid: { borderColor: '#dc2626', borderWidth: 1.5 },
+  bioInput: { minHeight: 84, textAlignVertical: 'top', paddingVertical: 12, fontSize: 15, color: '#0f172a' },
+  bioInvalid: { borderWidth: 1.5, borderColor: '#dc2626', borderRadius: 12, paddingHorizontal: 10 },
+  // The Account card's tappable rows (Log out / Delete).
+  accountRow: { flexDirection: 'row', alignItems: 'center', minHeight: 50, gap: 12 },
+  accountRowText: { flex: 1, fontSize: 15, color: '#0f172a', fontWeight: '600' },
+  accountRowMeta: { fontSize: 13, color: '#94a3b8' },
+  accountRowDanger: { flex: 1, fontSize: 15, color: '#dc2626', fontWeight: '700' },
   photoRow: { flexDirection: 'row', alignItems: 'center', gap: 14, marginTop: 8 },
   photo: { width: 64, height: 64, borderRadius: 32 },
   photoPlaceholder: { backgroundColor: '#f1f5f9', alignItems: 'center', justifyContent: 'center' },
   photoPlaceholderText: { fontSize: 28 },
   photoBtn: {
-    borderWidth: 1, borderColor: '#3B6FF0', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10,
+    borderWidth: 1, borderColor: '#4A90E2', borderRadius: 10, paddingHorizontal: 14, paddingVertical: 10,
   },
-  photoBtnText: { color: '#3B6FF0', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  carRow: { flexDirection: 'row', gap: 10 },
-  carInput: { flex: 1 },
-  addressConfirmed: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-    borderWidth: 1, borderColor: '#86efac', backgroundColor: '#f0fdf4',
-    borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11,
-  },
-  addressConfirmedText: { flex: 1, fontSize: 15, color: '#15803d', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginRight: 8 },
-  addressEditHint: { fontSize: 12, color: '#16a34a', fontFamily: 'Nunito_600SemiBold', fontWeight: '600' },
+  photoBtnText: { color: '#4A90E2', fontSize: 14, fontWeight: '700' },
   geoRow: { paddingVertical: 10, borderBottomWidth: 1, borderBottomColor: '#f1f5f9' },
   geoText: { fontSize: 14, color: '#334155' },
   error: { color: '#b91c1c', fontSize: 13, marginTop: 12 },
-  dangerBtn: {
-    marginTop: 28, borderWidth: 1, borderColor: '#fecaca', backgroundColor: '#fef2f2', borderRadius: 10,
-    paddingVertical: 12, alignItems: 'center',
-  },
-  dangerBtnText: { color: '#b91c1c', fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
   prefRow: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
-    paddingVertical: 14, borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
+    paddingVertical: 14,
   },
-  prefLabel: { fontSize: 14, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#111' },
+  prefLabel: { fontSize: 14, fontWeight: '700', color: '#111' },
   prefSub: { fontSize: 12, color: '#64748b', marginTop: 4, lineHeight: 17 },
   saveBtn: {
-    marginTop: 12, backgroundColor: '#3B6FF0', borderRadius: 10, paddingVertical: 14, alignItems: 'center',
+    marginTop: 12, backgroundColor: '#e6effc', borderRadius: 14, paddingVertical: 14, alignItems: 'center',
   },
-  savedBtn: { backgroundColor: '#16a34a' },
-  saveText: { color: '#fff', fontSize: 16, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  savedBtn: { backgroundColor: '#d3e5fb' },
+  // Deep blue on the soft pill — white text on #e6effc was near-invisible
+  // (the washed-out "Save profile" in the screenshots).
+  saveText: { color: '#2F6FD6', fontSize: 16, fontWeight: '700' },
 });

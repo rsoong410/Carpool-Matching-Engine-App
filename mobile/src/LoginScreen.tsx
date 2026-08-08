@@ -56,9 +56,11 @@ export function LoginScreen({
     // return key or navigated away.
     <TouchableWithoutFeedback onPress={Keyboard.dismiss} accessible={false}>
     <View style={styles.container}>
-      <Text style={styles.title}>Carpool Matcher</Text>
+      <Text style={styles.logoMark}>🚗💨</Text>
+      <Text style={styles.title}>SchlApp</Text>
+      <Text style={styles.tagline}>Getting every kid where they need to be — together.</Text>
       <Text style={styles.subtitle}>
-        {mode === 'login' ? 'Log in to your account' : 'Create an account'}
+        {mode === 'login' ? 'Welcome back! Log in to your family account.' : 'Create your family account'}
       </Text>
       {mode === 'signup' && (
         <Text style={styles.signupHint}>
@@ -126,8 +128,10 @@ export function LoginScreen({
 
 const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: '#f7f8fc', justifyContent: 'center', paddingHorizontal: 28 },
-  title: { fontSize: 30, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', color: '#181b34', textAlign: 'center' },
-  subtitle: { fontSize: 15, color: '#8b93a7', textAlign: 'center', marginTop: 6, marginBottom: 28 },
+  logoMark: { fontSize: 40, textAlign: 'center', marginBottom: 6 },
+  title: { fontSize: 34, fontWeight: '800', color: '#4A90E2', textAlign: 'center' },
+  tagline: { fontSize: 14, color: '#64748b', textAlign: 'center', marginTop: 4 },
+  subtitle: { fontSize: 15, color: '#8b93a7', textAlign: 'center', marginTop: 14, marginBottom: 28 },
   signupHint: { fontSize: 13, color: '#8b93a7', textAlign: 'center', marginTop: -20, marginBottom: 20 },
   input: {
     borderWidth: 1, borderColor: '#e2e5ee', backgroundColor: '#fff', borderRadius: 14, paddingHorizontal: 14,
@@ -135,11 +139,11 @@ const styles = StyleSheet.create({
   },
   error: { color: '#b91c1c', fontSize: 14, marginBottom: 12, textAlign: 'center' },
   button: {
-    backgroundColor: '#3B6FF0', borderRadius: 14, paddingVertical: 15, alignItems: 'center',
+    backgroundColor: '#e6effc', borderRadius: 16, paddingVertical: 15, alignItems: 'center',
     marginTop: 4,
-    shadowColor: '#3B6FF0', shadowOpacity: 0.3, shadowRadius: 8, shadowOffset: { width: 0, height: 3 },
+    shadowColor: '#4A90E2', shadowOpacity: 0.3, shadowRadius: 8, shadowOffset: { width: 0, height: 3 },
     elevation: 2,
   },
-  buttonText: { color: '#fff', fontSize: 17, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
-  switch: { color: '#3B6FF0', fontSize: 14, fontFamily: 'Nunito_600SemiBold', fontWeight: '600', textAlign: 'center', marginTop: 18 },
+  buttonText: { color: '#2F6FD6', fontSize: 16, fontWeight: '700' },
+  switch: { color: '#4A90E2', fontSize: 14, fontWeight: '600', textAlign: 'center', marginTop: 18 },
 });

@@ -12,12 +12,14 @@
  * occur only on the literal date of their arrival window.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 
+import { getGroupEventAssignments } from './api';
+import { eventPlaceName } from './GroupEventDetail';
 import { MonthGrid, sameDay } from './MonthGrid';
-import { DAY_NAMES, ICON_DEST, MONTH_NAMES } from './theme';
-import { GroupEvent } from './types';
+import { DAY_NAMES, MONTH_NAMES, SUBHEAD } from './theme';
+import { GroupEvent, ProposedLeg } from './types';
 
 export function eventOccursOn(e: GroupEvent, date: Date): boolean {
   if (e.days.length === 0) {
@@ -26,6 +28,9 @@ export function eventOccursOn(e: GroupEvent, date: Date): boolean {
       && Number(iso.slice(5, 7)) - 1 === date.getMonth()
       && Number(iso.slice(8, 10)) === date.getDate();
   }
+  // A recurring series doesn't exist before it was created — don't light up
+  // matching weekdays stretching back in time forever, only from creation on.
+  if (e.created_at && isoOf(date) < e.created_at.slice(0, 10)) return false;
   return e.days.includes(date.getDay());
 }
 
@@ -39,7 +44,7 @@ function eventTimePassedOn(e: GroupEvent, date: Date): boolean {
   return at.getTime() < Date.now();
 }
 
-const DOT_COLOR = { past: '#9ca3af', upcoming: '#3B6FF0' } as const;
+const DOT_COLOR = { past: '#94a3b8', upcoming: '#4A90E2' } as const;
 /** One dot per status present that day (past = gray, upcoming = blue), not
  * one per event — capped so a busy day never grows a cluttered row. */
 function dayDotColors(dayEvents: GroupEvent[], date: Date): string[] {
@@ -55,6 +60,44 @@ function hhmm(iso: string): string {
   return `${((h + 11) % 12) + 1}:${String(m).padStart(2, '0')} ${ap}`;
 }
 
+function isoOf(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/** My actual scheduled role + times on one leg, from the current assignment —
+ * "driving there" vs "riding back," and when I leave / arrive. `null` if I'm not
+ * placed in a car on this leg. */
+type LegRole = { role: 'driver' | 'rider'; depart: string | null; arrive: string | null };
+function myLegRole(
+  leg: ProposedLeg | null, meId: string, myName: string | null,
+  which: 'outbound' | 'return', e: GroupEvent,
+): LegRole | null {
+  if (!leg) return null;
+  for (const car of leg.cars) {
+    const m = car.members.find((mm) => mm.owner === meId && mm.response !== 'declined');
+    if (!m) continue;
+    const tl = car.carpool?.timeline ?? [];
+    const stopTime = (needle: string) => tl.find((s) => s.label.includes(needle))?.time ?? null;
+    if (which === 'outbound') {
+      // Leave = my pickup (or, if I drive, when the car departs); arrive = ETA at
+      // the event.
+      const depart = m.seat_role === 'driver'
+        ? (tl[0]?.time ?? null)
+        : ((myName && stopTime('Pick up ' + myName)) || tl[0]?.time || null);
+      const arrive = car.carpool?.estimated_arrival ?? e.out_arrive_by;
+      return { role: m.seat_role, depart, arrive };
+    }
+    // Return: leave = when the car departs the event; arrive = my drop-off (or,
+    // if I drive, when I reach my own home).
+    const depart = tl[0]?.time ?? e.ret_leave_at ?? null;
+    const arrive = m.seat_role === 'driver'
+      ? (car.carpool?.estimated_arrival ?? null)
+      : ((myName && stopTime('Drop off ' + myName)) || car.carpool?.estimated_arrival || null);
+    return { role: m.seat_role, depart, arrive };
+  }
+  return null;
+}
+
 export function CalendarTab({
   events,
   meId,
@@ -62,10 +105,19 @@ export function CalendarTab({
 }: {
   events: GroupEvent[];
   meId: string | null;
-  onSelectEvent: (event: GroupEvent) => void;
+  onSelectEvent: (event: GroupEvent, date: Date) => void;
 }) {
   const today = useMemo(() => new Date(), []);
   const [selectedDate, setSelectedDate] = useState(today);
+
+  // Only the upcoming week shows real plans — schedules change, so anything
+  // further out is honest-to-goodness PENDING, not a promise. No dots there,
+  // and tapping such a day says so instead of showing a stale plan.
+  const horizonMs = useMemo(() => {
+    const h = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 7);
+    return h.getTime();
+  }, [today]);
+  const isPending = (date: Date) => date.getTime() >= horizonMs;
 
   const selectedEvents = events.filter((e) => eventOccursOn(e, selectedDate))
     .slice()
@@ -76,7 +128,7 @@ export function CalendarTab({
   return (
     <View style={styles.wrap}>
       <MonthGrid
-        dotsForDate={(date) => dayDotColors(events.filter((e) => eventOccursOn(e, date)), date)}
+        dotsForDate={(date) => (isPending(date) ? [] : dayDotColors(events.filter((e) => eventOccursOn(e, date)), date))}
         onPressDay={setSelectedDate}
         selectedDate={selectedDate}
         onToday={() => setSelectedDate(today)}
@@ -86,7 +138,12 @@ export function CalendarTab({
         <Text style={styles.dayListTitle}>
           {sameDay(selectedDate, today) ? 'Today' : `${DAY_NAMES[selectedDate.getDay()]}, ${MONTH_NAMES[selectedDate.getMonth()]} ${selectedDate.getDate()}`}
         </Text>
-        {selectedEvents.length === 0 ? (
+        {isPending(selectedDate) ? (
+          <Text style={styles.pendingNote}>
+            Pending — plans this far out firm up the week before, once families
+            set their schedules.
+          </Text>
+        ) : selectedEvents.length === 0 ? (
           <Text style={styles.emptyText}>No events this day.</Text>
         ) : (
           <>
@@ -94,7 +151,7 @@ export function CalendarTab({
               <>
                 {pastSelectedEvents.length > 0 && <Text style={styles.dayListSubhead}>Upcoming</Text>}
                 {upcomingEvents.map((e) => (
-                  <EventListRow key={e.id} event={e} meId={meId} onPress={() => onSelectEvent(e)} />
+                  <EventListRow key={e.id} event={e} meId={meId} occDate={isoOf(selectedDate)} onPress={() => onSelectEvent(e, selectedDate)} />
                 ))}
               </>
             )}
@@ -102,7 +159,7 @@ export function CalendarTab({
               <>
                 <Text style={styles.dayListSubhead}>Past</Text>
                 {pastSelectedEvents.map((e) => (
-                  <EventListRow key={e.id} event={e} meId={meId} past onPress={() => onSelectEvent(e)} />
+                  <EventListRow key={e.id} event={e} meId={meId} past occDate={isoOf(selectedDate)} onPress={() => onSelectEvent(e, selectedDate)} />
                 ))}
               </>
             )}
@@ -114,56 +171,110 @@ export function CalendarTab({
 }
 
 function EventListRow({
-  event: e, meId, past = false, onPress,
+  event: e, meId, past = false, occDate, onPress,
 }: {
-  event: GroupEvent; meId: string | null; past?: boolean; onPress: () => void;
+  event: GroupEvent; meId: string | null; past?: boolean; occDate?: string; onPress: (leg: 'outbound' | 'return') => void;
 }) {
   const mine = e.participants.find((p) => p.owner === meId && p.status === 'joined');
-  const joined = e.participants.filter((p) => p.status === 'joined').length;
+  const myName = mine?.username ?? null;
+
+  // My ACTUAL scheduled role per leg, from the current assignment for this date —
+  // "driving there / riding back" with real leave/arrive times, not the static
+  // "you could drive" flag. Skipped for past days (the plan's just history) and
+  // when I'm not in the event.
+  const [outRole, setOutRole] = useState<LegRole | null>(null);
+  const [retRole, setRetRole] = useState<LegRole | null>(null);
+  useEffect(() => {
+    if (past || !meId || !mine) { setOutRole(null); setRetRole(null); return; }
+    let alive = true;
+    getGroupEventAssignments(meId, e.id, occDate)
+      .then((r) => {
+        if (!alive) return;
+        setOutRole(myLegRole(r.outbound, meId, myName, 'outbound', e));
+        setRetRole(myLegRole(r.return_leg, meId, myName, 'return', e));
+      })
+      .catch(() => { if (alive) { setOutRole(null); setRetRole(null); } });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [e.id, meId, occDate, past]);
+
+  const status = past ? 'Past' : e.days.length > 0 ? 'Repeats' : 'One-time';
+
+  // One tappable card PER leg I'm on — "Going there" and "Coming back" are shown
+  // as separate rows, each opening the event on this date. Times live on their own
+  // line so they never get cut off.
+  const legCard = (
+    key: string, icon: string, dir: string, role: LegRole, leg: 'outbound' | 'return',
+  ) => {
+    const arriveWord = leg === 'return' ? (role.role === 'driver' ? 'Home' : 'Dropoff') : 'Arrive';
+    return (
+      <Pressable key={key} onPress={() => onPress(leg)} style={[styles.eventRow, past && styles.eventRowPast]}>
+        <Text style={[styles.eventIcon, past && styles.eventTextPast]}>{icon}</Text>
+        <View style={{ flex: 1 }}>
+          <Text style={[styles.eventDest, past && styles.eventTextPast]} numberOfLines={1}>{eventPlaceName(e)}</Text>
+          <Text style={[styles.eventLeg, past && styles.eventTextPast]} numberOfLines={1}>
+            {dir} · {role.role === 'driver' ? '🚗 Driving' : '🧍 Riding'}
+          </Text>
+          {(role.depart || role.arrive) && (
+            <Text style={[styles.eventTime, past && styles.eventTextPast]} numberOfLines={1}>
+              {role.depart ? `Leave ${hhmm(role.depart)}` : ''}
+              {role.depart && role.arrive ? '  →  ' : ''}
+              {role.arrive ? `${arriveWord} ${hhmm(role.arrive)}` : ''}
+            </Text>
+          )}
+        </View>
+        <Text style={[styles.eventStatus, { color: past ? '#94a3b8' : '#4A90E2' }]}>{status}</Text>
+      </Pressable>
+    );
+  };
+
+  if (outRole || retRole) {
+    return (
+      <>
+        {outRole && legCard('out', '🚗', 'Going there', outRole, 'outbound')}
+        {retRole && legCard('ret', '🏠', 'Coming back', retRole, 'return')}
+      </>
+    );
+  }
+
+  // Fallback (loading, past, or I'm unassigned): one plain card with the event's
+  // own times on their own line.
   return (
-    <Pressable onPress={onPress} style={[styles.eventRow, past && styles.eventRowPast]}>
+    <Pressable onPress={() => onPress('outbound')} style={[styles.eventRow, past && styles.eventRowPast]}>
       <Text style={[styles.eventIcon, past && styles.eventTextPast]}>🚗</Text>
       <View style={{ flex: 1 }}>
-        <Text style={[styles.eventDest, past && styles.eventTextPast]} numberOfLines={1}>
-          {e.title || e.destination.label || 'Group event'}
-        </Text>
-        {!!e.title?.trim() && (
-          <Text style={[styles.eventTime, past && styles.eventTextPast]} numberOfLines={1}>
-            {ICON_DEST} {e.destination.label}
-          </Text>
-        )}
-        <Text style={[styles.eventTime, past && styles.eventTextPast]}>
-          Arrive by {hhmm(e.out_arrive_by)}
-          {e.two_way && e.ret_leave_at ? ` · heads home ${hhmm(e.ret_leave_at)}` : ''}
-        </Text>
+        <Text style={[styles.eventDest, past && styles.eventTextPast]} numberOfLines={1}>{eventPlaceName(e)}</Text>
         <Text style={[styles.eventTime, past && styles.eventTextPast]} numberOfLines={1}>
-          {joined} famil{joined === 1 ? 'y' : 'ies'}{mine?.can_drive_out || mine?.can_drive_ret ? ' · you could drive' : ''}
+          There by {hhmm(e.out_arrive_by)}
+          {e.two_way && e.ret_leave_at ? `  →  Departure at ${hhmm(e.ret_leave_at)}` : ''}
         </Text>
       </View>
-      <Text style={[styles.eventStatus, { color: past ? '#94a3b8' : '#3B6FF0' }]}>
-        {past ? 'Past' : e.days.length > 0 ? 'Repeats' : 'One-time'}
-      </Text>
+      <Text style={[styles.eventStatus, { color: past ? '#94a3b8' : '#4A90E2' }]}>{status}</Text>
     </Pressable>
   );
 }
 
 const styles = StyleSheet.create({
-  wrap: { flex: 1, paddingHorizontal: 16 },
+  // 32 + the month header's own 12 = the same standardized ~44 top inset the
+  // other tabs use.
+  wrap: { flex: 1, paddingHorizontal: 16, paddingTop: 32 },
   dayList: { flex: 1, marginTop: 10, borderTopWidth: 1, borderTopColor: '#eef0f5', paddingTop: 10 },
-  dayListTitle: { fontSize: 14, color: '#64748b', fontFamily: 'Nunito_700Bold', fontWeight: '700', marginBottom: 6 },
+  dayListTitle: { fontSize: 14, color: '#64748b', fontWeight: '700', marginBottom: 6 },
   dayListSubhead: {
-    fontSize: 11, color: '#94a3b8', fontFamily: 'Nunito_700Bold', fontWeight: '700',
-    textTransform: 'uppercase', letterSpacing: 0.5, marginTop: 10, marginBottom: 2,
+    ...SUBHEAD,
+    marginTop: 10, marginBottom: 2,
   },
   emptyText: { fontSize: 13, color: '#94a3b8', paddingVertical: 12 },
+  pendingNote: { fontSize: 13, color: '#94a3b8', paddingVertical: 12, lineHeight: 19 },
   eventRow: {
     flexDirection: 'row', alignItems: 'center', gap: 10,
     paddingVertical: 12, borderBottomWidth: 1, borderBottomColor: '#f1f5f9',
   },
   eventRowPast: { opacity: 0.55 },
   eventIcon: { fontSize: 18 },
-  eventDest: { fontSize: 15, color: '#111', fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  eventDest: { fontSize: 15, color: '#111', fontWeight: '700' },
   eventTime: { fontSize: 12, color: '#64748b', marginTop: 1 },
+  eventLeg: { fontSize: 12, color: '#334155', marginTop: 2, fontWeight: '600' },
   eventTextPast: { color: '#94a3b8' },
-  eventStatus: { fontSize: 11, fontFamily: 'Nunito_700Bold', fontWeight: '700' },
+  eventStatus: { fontSize: 11, fontWeight: '700' },
 });

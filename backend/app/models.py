@@ -97,11 +97,14 @@ class Trip(BaseModel):
       - pickup  : when this family can leave their ORIGIN.
       - arrival : when they must reach their DESTINATION.
 
-    The `seats` field means different things per role:
-      - role=DRIVER : seats = passenger seats AVAILABLE for others
-                      (do NOT count the driver themselves).
-      - role=RIDER  : seats = how many people in this family need a ride
-                      (usually 1; e.g. 2 if a parent rides along with a kid).
+    Seats and party size are SEPARATE, and both always apply — because this
+    family's role is an OUTPUT of the solver, not something they declared, so
+    a single number can't stand in for both:
+      - `seats`      : passenger seats they can offer OTHERS if they end up
+                       driving (do NOT count their own party).
+      - `party_size` : how many people in this family actually need the ride
+                       (usually 1; e.g. 2 if a parent rides along with a kid).
+                       This is what a car's remaining seats are spent on.
     """
 
     id: str
@@ -120,7 +123,10 @@ class Trip(BaseModel):
     pickup: TimeWindow   # acceptable times to depart / be picked up at origin
     arrival: TimeWindow  # acceptable times to reach the destination
 
+    # Seats this family can offer OTHERS if they drive.
     seats: int = Field(1, ge=1)
+    # How many of this family need the ride — what a car's seats get spent on.
+    party_size: int = Field(1, ge=1)
 
     # Rider preference: may this rider share the car with OTHER riders? When
     # False, the matcher will only place them in a car by themselves (a private
@@ -202,7 +208,10 @@ class Carpool(BaseModel):
 
     @property
     def seats_used(self) -> int:
-        return sum(r.seats for r in self.riders)
+        # A rider consumes one seat PER PERSON in their family, not one per
+        # family — `party_size`, never their own `seats` (that's the capacity
+        # they'd have offered had THEY been the one driving).
+        return sum(r.party_size for r in self.riders)
 
     @property
     def seats_remaining(self) -> int:

@@ -47,11 +47,11 @@ const styles = StyleSheet.create({
   fab: {
     position: 'absolute', right: 18, bottom: 18,
     width: 56, height: 56, borderRadius: 28,
-    backgroundColor: '#3B6FF0', alignItems: 'center', justifyContent: 'center',
+    backgroundColor: '#4A90E2', alignItems: 'center', justifyContent: 'center',
     shadowColor: '#000', shadowOpacity: 0.25, shadowRadius: 8, shadowOffset: { width: 0, height: 3 },
     elevation: 6,
   },
-  fabPlus: { color: '#fff', fontSize: 26, fontFamily: 'Nunito_800ExtraBold', fontWeight: '800', marginTop: -2 },
+  fabPlus: { color: '#fff', fontSize: 26, fontWeight: '800', marginTop: -2 },
   backdrop: {
     flex: 1, backgroundColor: 'rgba(15,23,42,0.45)', alignItems: 'center', justifyContent: 'center',
   },
@@ -63,5 +63,5 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18, paddingVertical: 16,
   },
   actionIcon: { fontSize: 22 },
-  actionLabel: { fontSize: 16, fontFamily: 'Nunito_700Bold', fontWeight: '700', color: '#0f172a' },
+  actionLabel: { fontSize: 16, fontWeight: '700', color: '#0f172a' },
 });

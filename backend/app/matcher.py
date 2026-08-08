@@ -1,25 +1,19 @@
 """
-The greedy carpool matcher (v1).
+Feasibility math shared by both leg models (`app.group_matcher` is the actual
+caller — this module owns no policy of its own anymore, just the interval-
+intersection check + timeline builder for a pickup leg and its dropoff
+mirror). Reads the data model (models.py) and asks a `RoutingProvider`
+(routing/) for travel times, but owns no geometry or data shapes of its own.
 
-This module is the only place that knows the *policy* for turning a pile of
-`Trip`s into `Carpool`s. It reads the data model (models.py) and asks a
-`RoutingProvider` (routing/) for travel times, but owns no geometry or data
-shapes of its own.
-
-The overall algorithm (built in two steps):
-
-  STEP 1 (this file, so far): the cheap filters + the feasibility check.
-    - `split_by_role`      : drivers vs. riders.
-    - `passes_cheap_filters`: same destination, arrival windows overlap, seats
-                              remain. NO routing — these are the fast rejects we
-                              run before paying for travel-time queries.
-    - `feasible_schedule`  : the expensive check. Given a driver and an ORDERED
-                              list of riders to pick up, is there any departure
-                              time that keeps EVERYONE inside their pickup AND
-                              arrival windows? Returns the schedule (with detour)
-                              if so, else None.
-
-  STEP 2 (next): the greedy assignment loop, which will call the two above.
+  - `passes_cheap_filters` / `passes_cheap_filters_dropoff`: same
+    destination/origin, window overlap, seats remain. NO routing — fast
+    rejects run before paying for travel-time queries.
+  - `feasible_schedule` / `feasible_dropoff_schedule`: the expensive check.
+    Given a driver and an ORDERED list of riders, is there any departure time
+    that keeps EVERYONE inside their pickup AND arrival windows? Returns the
+    schedule (with detour) if so, else None.
+  - `build_timeline` / `build_dropoff_timeline`: concrete per-stop ETAs for
+    an already-proven-feasible schedule.
 
 ----------------------------------------------------------------------------
 Feasibility as interval intersection (the important idea)
@@ -62,7 +56,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-from app.models import Carpool, Location, StopTime, TimeWindow, Trip
+from app.models import Location, StopTime, TimeWindow, Trip
 from app.routing.base import RoutingProvider
 from app.routing.haversine import haversine_km
 
@@ -71,18 +65,10 @@ from app.routing.haversine import haversine_km
 # strict; a small radius matches how a real app behaves.
 DEST_MATCH_RADIUS_M = 150.0
 
-# Each pickup realistically takes a couple of minutes (a family getting in the
-# car), which the rigid drive-time model ignores. We surface that as a small
-# grace window on stop ETAs: the displayed time becomes a range whose upper end
-# adds this many minutes per pickup made so far.
-GRACE_MINUTES_PER_PICKUP = 3
-
-
-def split_by_role(trips: list[Trip]) -> tuple[list[Trip], list[Trip]]:
-    """Partition trips into (drivers, riders), preserving input order."""
-    drivers = [t for t in trips if t.role.value == "driver"]
-    riders = [t for t in trips if t.role.value == "rider"]
-    return drivers, riders
+# Each stop realistically takes a couple of minutes (a family getting in or
+# out of the car) — modeled as a fixed dwell added to the clock at each stop,
+# not a display-only range. Every later stop's ETA is pushed back accordingly.
+STOP_MINUTES = 2
 
 
 def same_destination(a: Location, b: Location) -> bool:
@@ -92,28 +78,6 @@ def same_destination(a: Location, b: Location) -> bool:
     real address (whose geocoded coordinates differ slightly) still match.
     """
     return haversine_km(a, b) * 1000.0 <= DEST_MATCH_RADIUS_M
-
-
-def _occurs_on_weekdays(days: list[int], trip: Trip) -> set[int]:
-    """The calendar weekdays (0=Sun..6=Sat, matching the app's day-of-week
-    picker) this event occurs on: its own `days` if it's a recurring event,
-    else just the single weekday of its one-time date."""
-    if days:
-        return set(days)
-    python_weekday = trip.pickup.earliest.weekday()  # Mon=0 .. Sun=6
-    return {(python_weekday + 1) % 7}
-
-
-def days_overlap(days_a: list[int], trip_a: Trip, days_b: list[int], trip_b: Trip) -> bool:
-    """True if two events could ever fall on the same calendar day.
-
-    Recurrence-aware matching: a rider who only travels Mondays shouldn't be
-    offered (or able to request/accept) a driver who only drives weekends, and
-    a one-time event should only match someone else free on its actual date.
-    Two recurring events match if their weekday sets share at least one day;
-    a one-time event is pinned to the single weekday of its own trip date.
-    """
-    return bool(_occurs_on_weekdays(days_a, trip_a) & _occurs_on_weekdays(days_b, trip_b))
 
 
 def passes_cheap_filters(rider: Trip, driver: Trip, seats_remaining: int) -> bool:
@@ -132,7 +96,7 @@ def passes_cheap_filters(rider: Trip, driver: Trip, seats_remaining: int) -> boo
     return (
         same_destination(rider.destination, driver.destination)
         and rider.arrival.overlaps(driver.arrival)
-        and seats_remaining >= rider.seats
+        and seats_remaining >= rider.party_size
     )
 
 
@@ -149,6 +113,43 @@ class FeasibleSchedule:
     latest_departure: datetime
     detour_minutes: float          # added vs. the driver going straight to dest
     arrival_if_earliest: datetime  # destination ETA if leaving as early as legal
+    # Destination ETA if leaving as LATE as legal — this is what's actually
+    # scheduled/displayed (see build_timeline/build_dropoff_timeline): leaving
+    # early is allowed (Assumption 2) but wastes everyone's time sitting
+    # around before the door opens, so the planned departure is the latest
+    # one that still gets everyone there by their own deadline, not the
+    # earliest one that happens to be feasible.
+    arrival_if_latest: datetime
+
+
+def _offsets_with_dwell(router: RoutingProvider, stops: list[Location]) -> tuple[list[float], float]:
+    """Cumulative minutes from departure to *arriving at* each stop, INCLUDING
+    the fixed STOP_MINUTES dwell spent at every intermediate stop (a pickup or
+    a drop-off) before driving on. Also returns the pure DRIVE total (no
+    dwell) for the detour metric.
+
+    Modeling the dwell here — not just as a display range in the timeline — is
+    what makes the arrival deadline actually honored: without it, adding a
+    2-minute stop to the drawn timeline pushed the real arrival past the
+    arrive-by time (e.g. a 7:45 deadline arriving at 7:47). With it, the
+    departure the intersection math picks is early enough that arrival +
+    dwells still lands by the deadline.
+
+    stops[0] is the origin (no dwell — departure IS time T); stops[-1] is the
+    final destination (no dwell after arriving). Every stop strictly between
+    is dwelled at before continuing.
+    """
+    offsets: list[float] = [0.0]  # offset to reach stops[0] (the origin) is 0
+    drive_total = 0.0
+    dwell_total = 0.0
+    for i in range(len(stops) - 1):
+        # Leaving stops[i]: if it's an intermediate stop (not the origin), we
+        # dwell there before driving on to stops[i + 1].
+        if i >= 1:
+            dwell_total += STOP_MINUTES
+        drive_total += router.duration_minutes(stops[i], stops[i + 1])
+        offsets.append(drive_total + dwell_total)
+    return offsets, drive_total
 
 
 def feasible_schedule(
@@ -165,15 +166,13 @@ def feasible_schedule(
 
     Returns a `FeasibleSchedule` if the intersection is non-empty, else None.
     """
-    # Cumulative travel time (minutes) from departure to each successive stop.
+    # Cumulative travel time (minutes) from departure to each successive stop,
+    # including the per-stop dwell (see _offsets_with_dwell).
     stops: list[Location] = [driver.origin]
     stops += [r.origin for r in riders_in_order]
     stops.append(driver.destination)
 
-    offsets: list[float] = [0.0]  # offset to reach stops[0] (the origin) is 0
-    for i in range(len(stops) - 1):
-        leg = router.duration_minutes(stops[i], stops[i + 1])
-        offsets.append(offsets[-1] + leg)
+    offsets, drive_total = _offsets_with_dwell(router, stops)
     # offsets now lines up with `stops`: offsets[k] = minutes to reach stops[k].
     offset_to_dest = offsets[-1]
 
@@ -205,8 +204,11 @@ def feasible_schedule(
     return FeasibleSchedule(
         earliest_departure=lo,
         latest_departure=hi,
-        detour_minutes=offset_to_dest - direct,
+        # Detour is EXTRA driving vs. going straight there — measured on drive
+        # time only, so per-stop dwell doesn't inflate the "+N min detour" line.
+        detour_minutes=drive_total - direct,
         arrival_if_earliest=lo + timedelta(minutes=offset_to_dest),
+        arrival_if_latest=hi + timedelta(minutes=offset_to_dest),
     )
 
 
@@ -242,7 +244,7 @@ def passes_cheap_filters_dropoff(rider: Trip, driver: Trip, seats_remaining: int
     return (
         same_destination(rider.origin, driver.origin)
         and rider.pickup.overlaps(driver.pickup)
-        and seats_remaining >= rider.seats
+        and seats_remaining >= rider.party_size
     )
 
 
@@ -261,10 +263,7 @@ def feasible_dropoff_schedule(
     stops += [r.destination for r in riders_in_order]
     stops.append(driver.destination)
 
-    offsets: list[float] = [0.0]
-    for i in range(len(stops) - 1):
-        leg = router.duration_minutes(stops[i], stops[i + 1])
-        offsets.append(offsets[-1] + leg)
+    offsets, drive_total = _offsets_with_dwell(router, stops)
     offset_to_dest = offsets[-1]
 
     # Everyone boards at departure: intersect all pickup windows at offset 0.
@@ -286,52 +285,10 @@ def feasible_dropoff_schedule(
     return FeasibleSchedule(
         earliest_departure=lo,
         latest_departure=hi,
-        detour_minutes=offset_to_dest - direct,
+        detour_minutes=drive_total - direct,
         arrival_if_earliest=lo + timedelta(minutes=offset_to_dest),
+        arrival_if_latest=hi + timedelta(minutes=offset_to_dest),
     )
-
-
-# ---------------------------------------------------------------------------
-# STEP 2: the greedy assignment loop
-# ---------------------------------------------------------------------------
-# With the cheap filters and feasibility check in hand, the loop itself is
-# small. Policy choices, all v1 and all reversible:
-#
-#   * Rider order: MOST-CONSTRAINED-FIRST. We process riders with the fewest
-#     feasible drivers first, so a rider with only one option isn't starved by
-#     a flexible rider greedily taking that car. (Computed once against empty
-#     cars — a heuristic, not a guarantee of global optimality.)
-#
-#   * Driver choice: SMALLEST ADDED DETOUR. For each rider we pick the driver
-#     (and pickup position) that adds the least driving time. This is the metric
-#     we already have plumbed; "fill cars fully" is a different objective we are
-#     deliberately not chasing yet.
-#
-#   * Multi-rider cars: CHEAPEST INSERTION. A car may already hold riders, so we
-#     try the newcomer at every position in the existing pickup order and keep
-#     the feasible one with the smallest increase in total detour.
-#
-# The result is a greedy local optimum, not a globally optimal assignment. That
-# is an honest, explainable v1; smarter search can come later behind the same
-# function signature.
-
-
-@dataclass
-class MatchResult:
-    """What the matcher produces: the carpools formed and the riders left over.
-
-    `unmatched` is a first-class, valid outcome — a rider nobody could carry
-    within everyone's windows comes back here rather than being forced into a
-    car that breaks a constraint.
-    """
-
-    carpools: list[Carpool]
-    unmatched: list[Trip]
-
-
-def _seats_used(manifest: list[Trip]) -> int:
-    """Total party size currently assigned to a car."""
-    return sum(r.seats for r in manifest)
 
 
 def _can_share(rider: Trip, manifest: list[Trip]) -> bool:
@@ -352,8 +309,7 @@ def _feasible_candidate_count(
 
     Used only to order riders (most-constrained-first). Cheap filter then the
     real feasibility check, each driver considered as an empty car. `mode`
-    picks the leg model ('pickup' or 'dropoff'); the default keeps `match()`
-    and every legacy caller untouched.
+    picks the leg model ('pickup' or 'dropoff').
     """
     cheap = passes_cheap_filters if mode == "pickup" else passes_cheap_filters_dropoff
     feas = feasible_schedule if mode == "pickup" else feasible_dropoff_schedule
@@ -366,92 +322,22 @@ def _feasible_candidate_count(
     return count
 
 
-def match(router: RoutingProvider, trips: list[Trip]) -> MatchResult:
-    """Greedily assign riders to drivers; return the carpools and the leftovers.
-
-    See the block comment above for the policy. The flow:
-      1. split into drivers / riders;
-      2. order riders most-constrained-first;
-      3. for each rider, find the (driver, pickup position) with the smallest
-         added detour that keeps the whole car feasible, and assign it;
-      4. riders with no feasible car come back as `unmatched`.
-    """
-    drivers, riders = split_by_role(trips)
-
-    # Working state per driver: the ordered manifest and its current detour.
-    manifests: dict[str, list[Trip]] = {d.id: [] for d in drivers}
-    current_detour: dict[str, float] = {d.id: 0.0 for d in drivers}
-
-    # Step 2: most-constrained-first. Tie-break by bigger party (harder to seat)
-    # then id, so the order is deterministic.
-    order = sorted(
-        riders,
-        key=lambda r: (
-            _feasible_candidate_count(router, r, drivers),
-            -r.seats,
-            r.id,
-        ),
-    )
-
-    unmatched: list[Trip] = []
-
-    for rider in order:
-        # Best assignment found so far: (added_detour, driver_id, position, sched).
-        best: tuple[float, str, int, FeasibleSchedule] | None = None
-
-        for driver in drivers:
-            manifest = manifests[driver.id]
-            seats_remaining = driver.seats - _seats_used(manifest)
-            if not passes_cheap_filters(rider, driver, seats_remaining):
-                continue
-            if not _can_share(rider, manifest):
-                continue  # private-ride rider can't join an occupied car
-
-            # Cheapest insertion: try the newcomer at every pickup position.
-            for pos in range(len(manifest) + 1):
-                trial = manifest[:pos] + [rider] + manifest[pos:]
-                sched = feasible_schedule(router, driver, trial)
-                if sched is None:
-                    continue
-                added = sched.detour_minutes - current_detour[driver.id]
-                # Tie-break on driver id for determinism.
-                key = (added, driver.id, pos)
-                if best is None or key < (best[0], best[1], best[2]):
-                    best = (added, driver.id, pos, sched)
-
-        if best is None:
-            unmatched.append(rider)
-            continue
-
-        _, driver_id, pos, sched = best
-        manifest = manifests[driver_id]
-        manifests[driver_id] = manifest[:pos] + [rider] + manifest[pos:]
-        current_detour[driver_id] = sched.detour_minutes
-
-    # Build Carpool results for drivers who ended up carrying someone.
-    carpools: list[Carpool] = []
-    for driver in drivers:  # input order, for stable output
-        manifest = manifests[driver.id]
-        if not manifest:
-            continue
-        sched = feasible_schedule(router, driver, manifest)  # final, always feasible
-        carpools.append(
-            Carpool(
-                driver=driver,
-                riders=manifest,
-                total_detour_minutes=sched.detour_minutes if sched else None,
-                estimated_arrival=sched.arrival_if_earliest if sched else None,
-                estimated_arrival_latest=(
-                    sched.arrival_if_earliest
-                    + timedelta(minutes=GRACE_MINUTES_PER_PICKUP * len(manifest))
-                    if sched else None
-                ),
-                timeline=build_timeline(router, driver, manifest, sched.earliest_departure)
-                if sched else [],
-            )
-        )
-
-    return MatchResult(carpools=carpools, unmatched=unmatched)
+def _short_place(label: str | None, fallback: str) -> str:
+    """A short, human name for a stop label — full geocoded addresses for a
+    named place (a school, a park) come back from Nominatim as "Name, house
+    number, street, neighborhood, city, county, state, zip, country," which
+    is unreadable in a one-line stop label. Take just the first component
+    UNLESS it's a bare house number (a plain home address, not a named
+    place), in which case pair it with the street name too so "6904" alone
+    doesn't lose the only useful part of the address."""
+    if not label:
+        return fallback
+    parts = [p.strip() for p in label.split(",") if p.strip()]
+    if not parts:
+        return fallback
+    if parts[0].replace(" ", "").isdigit() and len(parts) > 1:
+        return f"{parts[0]} {parts[1]}"
+    return parts[0]
 
 
 def build_timeline(
@@ -469,25 +355,17 @@ def build_timeline(
         StopTime(kind="depart", label=f"{driver.family} departs", time=departure)
     ]
     clock = departure
-    grace = timedelta(minutes=0)  # accumulates GRACE_MINUTES_PER_PICKUP per pickup
     prev = driver.origin
     for rider in riders_in_order:
         clock = clock + timedelta(minutes=router.duration_minutes(prev, rider.origin))
-        grace = grace + timedelta(minutes=GRACE_MINUTES_PER_PICKUP)
         timeline.append(
-            StopTime(
-                kind="pickup",
-                label=f"Pick up {rider.family}",
-                time=clock,
-                time_latest=clock + grace,
-            )
+            StopTime(kind="pickup", label=f"Pick up {rider.family}", time=clock)
         )
+        clock = clock + timedelta(minutes=STOP_MINUTES)  # time spent at this stop
         prev = rider.origin
     clock = clock + timedelta(minutes=router.duration_minutes(prev, driver.destination))
-    dest = driver.destination.label or "destination"
-    timeline.append(
-        StopTime(kind="arrive", label=f"Arrive {dest}", time=clock, time_latest=clock + grace)
-    )
+    dest = _short_place(driver.destination.label, "destination")
+    timeline.append(StopTime(kind="arrive", label=f"Arrive {dest}", time=clock))
     return timeline
 
 
@@ -501,28 +379,20 @@ def build_dropoff_timeline(
     destination -> the driver's destination. Mirrors `build_timeline` with
     per-rider drop stops instead of per-rider pickups.
     """
-    origin = driver.origin.label or "the event"
+    origin = _short_place(driver.origin.label, "the event")
     timeline = [
         StopTime(kind="depart", label=f"{driver.family} departs {origin}", time=departure)
     ]
     clock = departure
-    grace = timedelta(minutes=0)  # each drop takes a couple of minutes too
     prev = driver.origin
     for rider in riders_in_order:
         clock = clock + timedelta(minutes=router.duration_minutes(prev, rider.destination))
-        grace = grace + timedelta(minutes=GRACE_MINUTES_PER_PICKUP)
         timeline.append(
-            StopTime(
-                kind="dropoff",
-                label=f"Drop off {rider.family}",
-                time=clock,
-                time_latest=clock + grace,
-            )
+            StopTime(kind="dropoff", label=f"Drop off {rider.family}", time=clock)
         )
+        clock = clock + timedelta(minutes=STOP_MINUTES)  # time spent at this stop
         prev = rider.destination
     clock = clock + timedelta(minutes=router.duration_minutes(prev, driver.destination))
-    dest = driver.destination.label or "home"
-    timeline.append(
-        StopTime(kind="arrive", label=f"Arrive {dest}", time=clock, time_latest=clock + grace)
-    )
+    dest = _short_place(driver.destination.label, "home")
+    timeline.append(StopTime(kind="arrive", label=f"Arrive {dest}", time=clock))
     return timeline
