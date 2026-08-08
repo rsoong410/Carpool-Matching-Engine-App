@@ -19,8 +19,7 @@ the resulting plan on a map.
 
 > **The mental model (important):** there is **no "rider" or "driver" role** you
 > pick. Every event is a **group event** — a shared plan that families *join*
-> with their own constraints — and a solver decides who drives each leg. See
-> `HANDOFF.md` for the fuller narrative and the running change log.
+> with their own constraints — and a solver decides who drives each leg.
 
 ---
 
@@ -110,7 +109,7 @@ Needs Android Studio + a running emulator (Pixel · API 34 · **Google Play** im
 `ROUTE_GEOMETRY` (`osrm`|`none`), `OSRM_BASE_URL`, `CARPOOL_DB` (SQLite path).
 Self-hosting OSRM is documented in [`backend/docker/osrm/`](backend/docker/osrm).
 
-**Gates:** `cd backend && python -m pytest -q` (**110 passing**) ·
+**Gates:** `cd backend && python -m pytest -q` (**111 passing**) ·
 `cd mobile && npx tsc --noEmit` (silent). The app is run by hand on an emulator —
 verification is via these two gates, not an automated UI harness.
 
@@ -238,7 +237,7 @@ reuses the same day-bubble picker and collapses the roster to an avatar stack +
 ## Status
 
 The **family model** (auto-assignment, group events, join/leave, per-occurrence
-availability) is built end-to-end and exercised by the backend test suite (78
+availability) is built end-to-end and exercised by the backend test suite (111
 pytest green; the mobile client type-checks clean). The old rider/driver +
 ride-request system it replaced is fully removed.
 
@@ -247,9 +246,6 @@ ride-request system it replaced is fully removed.
 - Real **GPS / live-location** tracking (a "Completed" state currently uses a
   time-based heuristic: 30 min past the event's last time).
 - **Push notifications** (Expo Go has no push here; coordination requests surface
-  via the 8-second poll instead).
+  via a short-interval poll instead).
 - A provisioned, **self-hosted OSRM** deployment (tooling is ready in
-  `backend/docker/osrm/`; not stood up from this environment).
-
-`HANDOFF.md` is the authoritative, dated change log — read it first when picking
-this up.
+  `backend/docker/osrm/`; not yet stood up).
