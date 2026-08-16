@@ -167,7 +167,7 @@ function milesBetween(a: { lat: number; lng: number }, b: { lat: number; lng: nu
 }
 
 /** Read-only profile card — tapping a name in a candidate list opens this
- * instead of immediately jumping into "send a request." Shows whatever the
+ * instead of immediately jumping into "send a request." This fix Shows whatever the
  * contact card already carries (photo, name, rating, car if a driver, bio,
  * neighborhood) — no new data fetch, since `ContactOut` already has it all. */
 function ProfileViewModal({
